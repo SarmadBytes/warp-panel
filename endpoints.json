@@ -1,0 +1,14 @@
+{
+  "note": "Consumer WARP MASQUE endpoints (162.159.198.0/24) that connected over HTTP/2 from Lahore home fiber on 2026-11-01. 162.159.198.2 is the client default and was blocked. Your ISP may differ - use 'Find best endpoint'. Copy this file to %LOCALAPPDATA%\\WarpPanel\\endpoints.json to keep your own list.",
+  "tested": "2026-11-01",
+  "endpoints": [
+    "162.159.198.10:443",
+    "162.159.198.27:443",
+    "162.159.198.50:443",
+    "162.159.198.100:443",
+    "162.159.198.200:443",
+    "162.159.198.66:443",
+    "162.159.198.116:443",
+    "162.159.198.171:443"
+  ]
+}
