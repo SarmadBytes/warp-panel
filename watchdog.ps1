@@ -31,7 +31,7 @@ function Start-Failover([string]$Why) {
     Write-PanelLog -File $log -Message "Failover: $Why"
     $list = @(Get-WarpSortedEndpoints -RepoRoot $PSScriptRoot | ForEach-Object { $_.Endpoint })
     # After a full failed round, start again from the best endpoint instead of after the current one.
-    $after = if ($state.allFailed) { $null } else { (Get-WarpConfig).Endpoint }
+    $after = if ($state.allFailed) { $null } else { Get-WarpCurrentServer }
     $ok = Connect-WarpFailover -Endpoints $list -After $after -LogFile $log
     Add-WarpHistory $(if ($ok) { 'fix' } else { 'fail' })
     $state.allFailed = -not $ok

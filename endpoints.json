@@ -1,14 +1,24 @@
 {
-  "note": "Consumer WARP MASQUE endpoints (162.159.198.0/24) that connected over HTTP/2 from Lahore home fiber on 2026-11-01. 162.159.198.2 is the client default and was blocked. Your ISP may differ - use 'Find best endpoint'. Copy this file to %LOCALAPPDATA%\\WarpPanel\\endpoints.json to keep your own list.",
-  "tested": "2026-11-01",
+  "note": "Servers tested from Lahore home fiber on 2026-11-20. 'wg:' = WireGuard to 188.114.96.0/22 - lands in Cloudflare Karachi (KHI), ping ~27 ms, 18-28 Mbps on a 30 Mbps line. Plain ip:port = MASQUE over HTTP/2 to 162.159.198.0/24 - lands in Singapore; on 2026-11-20 the ISP route to 162.159.x.x had ~70% packet loss (0.1-0.2 Mbps, pages often did not open). Your ISP may differ - use 'Fix my connection'. Copy this file to %LOCALAPPDATA%\\WarpPanel\\endpoints.json to keep your own list.",
+  "tested": "2026-11-20",
   "endpoints": [
-    "162.159.198.10:443",
+    "wg:188.114.96.1:2408",
+    "wg:188.114.97.27:2408",
+    "wg:188.114.98.171:2408",
+    "wg:188.114.99.50:2408",
+    "wg:188.114.96.1:854",
+    "wg:188.114.96.1:500",
+    "wg:188.114.96.1:4500",
+    "wg:188.114.96.1:1701",
+    "162.159.198.160:443",
+    "162.159.198.46:443",
+    "162.159.198.86:443",
+    "162.159.198.195:443",
+    "162.159.198.233:443",
+    "162.159.198.105:443",
+    "162.159.198.1:443",
     "162.159.198.27:443",
-    "162.159.198.50:443",
-    "162.159.198.100:443",
-    "162.159.198.200:443",
-    "162.159.198.66:443",
-    "162.159.198.116:443",
-    "162.159.198.171:443"
+    "162.159.198.171:443",
+    "162.159.198.200:443"
   ]
 }

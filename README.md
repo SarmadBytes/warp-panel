@@ -21,42 +21,66 @@ What we measured on a Lahore fiber line (2026-11-01):
 
 The WARP client always falls back to `162.159.198.2`, so it never finds the working path on its own.
 
-Filtering changes day to day: on 2026-11-02 the same line also connected through `162.159.198.2`, and connects took 5–30 s (the client retries about every 6 s). That is why the panel has **Find best endpoint** and **Auto-failover**.
+Filtering changes day to day: on 2026-11-02 the same line also connected through `162.159.198.2`, and connects took 5–30 s (the client retries about every 6 s). That is why the panel has **Fix my connection** and **Auto-fix**.
+
+**Update 2026-11-20 (same line):** the ISP route to Cloudflare's `162.159.x.x` addresses, where all MASQUE endpoints live, became very bad: about 70% packet loss and 270 ms ping to Singapore. MASQUE still showed "Connected" but carried 0.1–0.2 Mbps, and most pages did not open. At the same time Cloudflare's Karachi addresses `188.114.96.0/22` answered in 25 ms, and **WireGuard to them works again**:
+
+| Path (2026-11-20, 30 Mbps fiber) | Lands in | Ping | Download |
+|---|---|---|---|
+| **WireGuard to `188.114.96.0/22`** (UDP 2408, 500, 1701, 4500, 854) | **Karachi** | **~27 ms** | **18–28 Mbps** |
+| MASQUE over HTTP/2 to `162.159.198.0/24` | Singapore | 270–430 ms | 0.1–0.2 Mbps |
+| MASQUE over HTTP/2 or HTTP/3 to `188.114.96.0/22` | - | fails | - |
+| WireGuard to `162.159.192.1:2408` (client default) | - | fails | - |
+
+So the panel now tries **WireGuard on the Karachi addresses first** and keeps MASQUE as the fallback.
 
 ## The fix (works without this app)
 
-Run in PowerShell or Command Prompt:
+Run in PowerShell or Command Prompt. Best on 2026-11-20 - WireGuard through Cloudflare Karachi:
 
 ```
-warp-cli tunnel protocol set MASQUE
-warp-cli tunnel masque-options set h2-only
-warp-cli tunnel endpoint set 162.159.198.10:443
+warp-cli tunnel protocol set WireGuard
+warp-cli tunnel endpoint set 188.114.96.1:2408
 warp-cli mode warp
 warp-cli connect
 ```
 
-Check it: open <https://www.cloudflare.com/cdn-cgi/trace> — you want `warp=on`.
+If WireGuard is blocked on your line, use MASQUE over HTTP/2 (the 2026-11-01 fix):
 
-Undo: `warp-cli tunnel endpoint reset` and `warp-cli tunnel masque-options reset`.
+```
+warp-cli tunnel protocol set MASQUE
+warp-cli tunnel masque-options set h2-only
+warp-cli tunnel endpoint set 162.159.198.160:443
+warp-cli mode warp
+warp-cli connect
+```
 
-Side note: websites still see your real country (`loc=PK`), even though the traffic leaves Cloudflare in Singapore. This is normal WARP behaviour, so banks, Upwork and Google do not flag your account as "logged in from abroad".
+Check it: open <https://www.cloudflare.com/cdn-cgi/trace> — you want `warp=on`. `colo=KHI` means Karachi.
+
+Undo: `warp-cli tunnel endpoint reset`, `warp-cli tunnel masque-options reset` and `warp-cli tunnel protocol reset`.
+
+Side note: websites still see your real country (`loc=PK`), whether the traffic leaves Cloudflare in Karachi or in Singapore. This is normal WARP behaviour, so banks, Upwork and Google do not flag your account as "logged in from abroad".
 
 ## What the panel adds
 
 ![Home](docs/screenshot-home.png) ![Settings](docs/screenshot-settings.png)
 
-**Home** (same layout as the Cloudflare One Client): one button, the state, best server + ping, the country websites see, auto-fix status, and two links - **Pause for gaming** and **Fix my connection**.
+**Home** (same layout as the Cloudflare One Client): one button, the state, and a details card - server and protocol, city (Karachi / Singapore), the IP websites see, ping and packet loss, live download / upload speed, data used this session, last speed test. Links: **Test speed**, **Next server**, **Copy details**, **Pause for gaming**, **Fix my connection**.
+
+**Stop, always:** while anything runs (connecting, testing, switching server), the main button and the tray menu item are **Stop**. It ends the job at once and turns WARP off. A stopped server test puts back the server you had before and keeps the results it already measured.
 
 **Settings** (Windows 11 settings-card layout, one page, no scrolling):
 
 | Group | Setting |
 |---|---|
-| Connection | **Server** - all servers sorted by ping, best first; Re-test · **Content filter** - Off / Malware / Malware + adult (1.1.1.1 for Families) |
-| Automatic | **Auto-fix** - every minute: reconnects if WARP drops, switches to the next server (best ping first, in a loop) if it stops carrying traffic. Never reconnects after you pause it · **Daily server test** · **Start with Windows** (tray) |
+| Connection | **Server** - all servers (WireGuard and MASQUE) sorted by measured download speed, fastest first; Re-test · **Content filter** - Off / Malware / Malware + adult (1.1.1.1 for Families) |
+| Automatic | **Auto-fix** - every minute: reconnects if WARP drops, switches to the next server (fastest first, in a loop) if it stops carrying traffic. Never reconnects after you pause it · **Daily server test** · **Start with Windows** (tray) · **Connect when the panel opens** (off by default) |
 | Expert | Protocol (MASQUE / WireGuard), transport (HTTP/2 / HTTP/3), mode · **Speed test** · **Reset to recommended** (= the Pakistan fix) |
 | Diagnostics | Run any `warp-cli` command, live log, copy log |
 
-**First start on a PC:** installs WARP if missing (official winget package), registers a free device (asks you first), tests all servers, picks the lowest ping, applies the fix and connects - by itself. Servers are re-tested every 24 hours.
+**Server test** (Fix my connection / Re-test): real test of the first 4 WireGuard servers - connect, page response, 3 MB download. Only if none gives 5 Mbps: a quick check of every MASQUE server with WARP off (TCP + TLS, a few seconds, all at once), then a real test of the fastest 3. The fastest server is applied and WARP connects. Usually 1-2 minutes.
+
+**First start on a PC:** installs WARP if missing (official winget package), registers a free device (asks you first), runs the server test, applies the fastest server and connects. After that the panel never connects by itself unless you turn on **Connect when the panel opens**.
 
 **Tray:** coloured dot (green / amber / red / grey), right-click menu, and a Windows notification when auto-fix switches server. Closing the window keeps it in the tray; **Quit** from the tray menu exits.
 
@@ -79,16 +103,17 @@ If Windows blocks the files after download: right-click the ZIP → Properties �
 | `WarpPanel.ps1` | The GUI |
 | `lib/WarpPanel.psm1` | All `warp-cli` logic (status, fix, endpoint test) |
 | `watchdog.ps1`, `watchdog-hidden.vbs` | Auto-failover check, run by the scheduled task `WarpPanel-Watchdog` |
-| `tests/` | `Test-WarpPanel.ps1` (every button's code on the real client) and `Test-WarpPanelGui.ps1` (clicks the real window) |
-| `endpoints.json` | Endpoint list. Put your own copy in `%LOCALAPPDATA%\WarpPanel\endpoints.json` to override |
+| `tests/` | `Test-WarpPanel.ps1` (every button's code on the real client) and `Test-WarpPanelGui.ps1` (clicks the real window: no auto-connect, Stop, details, Test speed, Next server, Stop test, full server test) |
+| `endpoints.json` | Server list: `wg:ip:port` = WireGuard, `ip:port` = MASQUE over HTTP/2. Put your own copy in `%LOCALAPPDATA%\WarpPanel\endpoints.json` to override |
 
 Logs and test reports: `%LOCALAPPDATA%\WarpPanel\`.
 
 ## Limits
 
-- Results come from one ISP in Lahore. Other ISPs may block other things — use **Find best endpoint**.
-- Filtering changes over time. An endpoint that works today may be blocked next month; auto-failover helps with that.
-- HTTP/2 over TCP is slower than QUIC: on a 30 Mbps line we measured 20–22 Mbps through WARP (direct: 28.6 Mbps), ~350–550 ms web latency via Singapore.
+- Results come from one ISP in Lahore. Other ISPs may block other things — use **Fix my connection**.
+- Filtering and routing change over time. A server that works today may be blocked or slow next week; the server test and Next server help with that.
+- Speeds on a 30 Mbps line: WireGuard via Karachi 18–28 Mbps (2026-11-20). MASQUE over HTTP/2 via Singapore gave 20–22 Mbps on 2026-11-01, but 0.1–0.2 Mbps on 2026-11-20 when the ISP route to `162.159.x.x` was bad.
+- Pages that are not hosted on Cloudflare can still take 1–3 s to start loading through WARP, even when the download speed is high (seen on 2026-11-20).
 - Android: the 1.1.1.1 app has no endpoint or HTTP/2 setting, so this fix cannot be applied there. A router-level setup is the way to cover phones (planned).
 
 ## Disclaimer

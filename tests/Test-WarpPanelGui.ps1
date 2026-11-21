@@ -1,59 +1,117 @@
 # Test-WarpPanelGui.ps1 - opens the real panel and clicks its buttons through Windows UI Automation.
 # Usage   : powershell -STA -ExecutionPolicy Bypass -File tests\Test-WarpPanelGui.ps1
-# Prereq  : WARP installed. Internet drops briefly (Disconnect / Connect). Leaves WARP connected.
+# Prereq  : WARP installed, WARP Panel closed. Internet drops on and off for about 5 minutes. Leaves WARP disconnected.
+# Checks  : no auto-connect on open, Stop while connecting, details card, Test speed, Next server,
+#           Stop test (puts back the previous server), full server test (WireGuard first).
+
+param([int]$From = 1)   # -From 5 runs only the server-test checks (5-7)
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $Root = Split-Path $PSScriptRoot -Parent
-$p = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Root 'WarpPanel.ps1')) -PassThru
+Import-Module (Join-Path $Root 'lib\WarpPanel.psm1') -Force
+$env:WARPPANEL_AUTOYES = '1'   # the panel answers its own Yes/No boxes, so no clicks on dialogs are needed
+$p = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $Root 'WarpPanel.ps1')) -PassThru
 $A = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
 $win = $null
-foreach ($i in 1..40) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.MainWindowHandle -ne 0) { $win = $A::FromHandle($p.MainWindowHandle); break } }
-if (-not $win) { 'FAIL window did not open'; return }
+$byPid = New-Object System.Windows.Automation.AndCondition(
+    (New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $p.Id)),
+    (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, 'WARP Panel')))
+foreach ($i in 1..60) { Start-Sleep -Milliseconds 500; $win = $A::RootElement.FindFirst($TS::Children, $byPid); if ($win) { break } }
+if (-not $win) { 'FAIL window did not open'; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; return }
 
-function El([string]$Id) { $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, $Id))) }
+function El([string]$Id) { $win.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, $Id))) }
 function Click([string]$Id) { (El $Id).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
 function Text([string]$Id) {
     $e = El $Id
+    if (-not $e) { return '' }
     $vp = $null
     if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) { return $vp.Current.Value }
     return $e.Current.Name
 }
-function WaitState([string[]]$Want, [int]$Sec) {
+function WaitText([string]$Id, [scriptblock]$Ok, [int]$Sec) {
     $t0 = Get-Date
-    while (((Get-Date) - $t0).TotalSeconds -lt $Sec) { $s = Text 'StateText'; if ($s -in $Want) { return $s }; Start-Sleep 1 }
-    return (Text 'StateText')
+    while (((Get-Date) - $t0).TotalSeconds -lt $Sec) { $v = Text $Id; if (& $Ok $v) { return $v }; Start-Sleep -Milliseconds 400 }
+    return (Text $Id)
 }
 $res = @()
-function Check($n, $ok, $d) { $script:res += $ok; '{0}  {1,-28} {2}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $n, $d }
+function Check($n, $ok, $d) { $script:res += [bool]$ok; '{0}  {1,-36} {2}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $n, $d }
 
-$s = WaitState @('Connected', 'Disconnected', 'Connecting', 'Unable') 15
-Check 'Opens and reads status' ($s -ne 'Reading...') "state=$s endpoint=$(Text 'EpText')"
+try {
+    [void](WaitText 'HomeState' { param($v) $v -and $v -ne 'Reading...' } 20)
+    Start-Sleep 4
+    if ($From -le 1) {
+    # 1. Opens without connecting by itself
+    $s = Text 'HomeState'
+    Check 'Opens, no auto-connect' ($s -in @('Disconnected', 'Paused for gaming')) "state=$s"
+    Check 'Details card filled' ((Text 'DetServer') -ne '-') ('server=' + (Text 'DetServer'))
 
-Click 'BtnDisconnect'; $s = WaitState @('Disconnected') 20
-Check 'Disconnect button' ($s -eq 'Disconnected') $s
+    # 2. Connect, then Stop while it is still connecting
+    Click 'BtnMain'
+    $b = WaitText 'BtnMain' { param($v) $v -eq 'Stop' } 6
+    Check 'Main button becomes Stop' ($b -eq 'Stop') "button=$b"
+    Click 'BtnMain'
+    $s = WaitText 'HomeState' { param($v) $v -eq 'Disconnected' } 40
+    Check 'Stop ends connect, WARP off' ($s -eq 'Disconnected' -and (Get-WarpStatus).State -eq 'Disconnected') "panel=$s warp=$((Get-WarpStatus).State)"
 
-Click 'BtnConnect'; $s = WaitState @('Connected') 90
-Check 'Connect button' ($s -eq 'Connected') $s
+    # 3. Connect fully: details, live speed, Test speed
+    Start-Sleep 2
+    Click 'BtnMain'
+    $s = WaitText 'HomeState' { param($v) $v -eq 'Connected' } 70
+    Check 'Connect' ($s -eq 'Connected') "state=$s"
+    $ip = WaitText 'DetIp' { param($v) $v -match '\(WARP\)' } 25
+    Check 'Sites see = WARP IP' ($ip -match '\(WARP\)') $ip
+    $ping = WaitText 'DetPing' { param($v) $v -match 'ms' } 15
+    Check 'Ping / loss shown' ($ping -match 'ms') $ping
+    Click 'LinkSpeed'
+    $sp = WaitText 'DetSpeed' { param($v) $v -match 'via WARP' } 45
+    Check 'Test speed' ($sp -match 'Mbps') $sp
+    Start-Sleep 6
+    $live = Text 'DetLive'; $sess = Text 'DetSession'
+    Check 'Live speed + session data' (($live -match 'Mbps') -and ($sess -match 'B')) "live=$live | session=$sess"
 
-Start-Sleep 6; Click 'BtnRefresh'; Start-Sleep 12
-$w = Text 'WarpText'; Check 'Traffic via WARP shown' ($w -like 'yes*') $w
+    # 4. Next server
+    $srv1 = Text 'DetServer'
+    Click 'LinkNext'
+    Start-Sleep 2
+    $s = WaitText 'HomeState' { param($v) $v -in @('Connected', 'Not working') } 70
+    $srv2 = WaitText 'DetServer' { param($v) $v -ne $srv1 } 15
+    Check 'Next server' ($s -eq 'Connected' -and $srv2 -ne $srv1) "state=$s now=$srv2"
+    }
 
-Click 'BtnSpeed'; Start-Sleep 30
-$log = Text 'LogBox'; $m = [regex]::Matches($log, 'Download [\d.]+ Mbps[^\r\n]*')
-Check 'Speed test button' ($m.Count -gt 0) $(if ($m.Count) { $m[$m.Count - 1].Value } else { 'no result in log' })
+    # 5. Fix my connection -> Stop test after a few seconds: WARP off + previous server back
+    Start-Sleep 3
+    $before = Get-WarpCurrentServer
+    Click 'LinkFix'
+    $b = WaitText 'BtnMain' { param($v) $v -eq 'Stop' } 10
+    Check 'Server test starts' ($b -eq 'Stop') "button=$b"
+    Start-Sleep 12
+    Click 'BtnStopTest'
+    $s = WaitText 'HomeState' { param($v) $v -eq 'Disconnected' } 60
+    Start-Sleep 6
+    $after = Get-WarpCurrentServer
+    Check 'Stop test: WARP off' ($s -eq 'Disconnected' -and (Get-WarpStatus).State -eq 'Disconnected') "panel=$s warp=$((Get-WarpStatus).State)"
+    Check 'Stop test: previous server back' ($after -eq $before) "before=$before after=$after"
 
-(El 'CmdBox').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('tunnel stats')
-Click 'BtnRun'; Start-Sleep 5
-$log = Text 'LogBox'
-Check 'Run warp-cli box' ($log -match 'Tunnel Protocol') 'tunnel stats output in log'
+    # 6. Full server test (WireGuard first), then the fastest is applied
+    Click 'LinkFix'
+    Start-Sleep 5
+    $s = WaitText 'HomeState' { param($v) $v -in @('Connected', 'Disconnected', 'Not working') -and (Text 'BtnMain') -ne 'Stop' } 240
+    $srv = Text 'DetServer'
+    $r = Get-WarpEndpointResults
+    $wg = @($r.results | Where-Object { $_.Endpoint -like 'wg:*' -and $_.Mbps })
+    Check 'Full test connects to the fastest' ($s -eq 'Connected') "state=$s server=$srv"
+    Check 'WireGuard results saved with speed' ($wg.Count -ge 1) (($wg | ForEach-Object { '{0}={1} Mbps' -f $_.Endpoint, $_.Mbps }) -join ', ')
 
-Click 'BtnGame'; $s = WaitState @('Disconnected') 20
-Check 'Game mode on' ($s -eq 'Disconnected') $s
-Start-Sleep 6
-Click 'BtnGame'; $s = WaitState @('Connected') 90
-Check 'Game mode off (reconnect)' ($s -eq 'Connected') $s
-
-Set-Content (Join-Path $env:TEMP 'warppanel_gui_log.txt') (Text 'LogBox')
-Stop-Process -Id $p.Id -Force
+    # 7. Disconnect
+    Click 'BtnMain'
+    $s = WaitText 'HomeState' { param($v) $v -eq 'Disconnected' } 30
+    Check 'Disconnect' ($s -eq 'Disconnected') "state=$s"
+}
+finally {
+    Set-Content (Join-Path $env:TEMP 'warppanel_gui_log.txt') (Text 'LogBox')
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    if ((Get-WarpStatus).State -ne 'Disconnected') { Invoke-WarpCli -Arguments @('disconnect') | Out-Null }
+}
 ''
 '{0} of {1} passed. Panel log: {2}' -f @($res | Where-Object { $_ }).Count, $res.Count, (Join-Path $env:TEMP 'warppanel_gui_log.txt')
