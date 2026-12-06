@@ -1,3 +1,7 @@
 *.log
 *.csv
 watchdog.json
+*.conf
+*.zip
+wgcf-account.toml
+phone-tunnels/

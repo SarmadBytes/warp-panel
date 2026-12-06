@@ -116,7 +116,7 @@ Logs and test reports: `%LOCALAPPDATA%\WarpPanel\`.
 - Filtering and routing change over time. A server that works today may be blocked or slow next week; the server test and Next server help with that.
 - Speeds on a 30 Mbps line: WireGuard via Karachi 18–28 Mbps (2026-11-20). MASQUE over HTTP/2 via Singapore gave 20–22 Mbps on 2026-11-01, but 0.1–0.2 Mbps on 2026-11-20 when the ISP route to `162.159.x.x` was bad.
 - Pages that are not hosted on Cloudflare can still take 1–3 s to start loading through WARP, even when the download speed is high (seen on 2026-11-20).
-- Android: the 1.1.1.1 app has no endpoint or HTTP/2 setting, so this fix cannot be applied there. A router-level setup is the way to cover phones (planned).
+- Android: the 1.1.1.1 app has no endpoint or HTTP/2 setting, so this fix cannot be applied there. Use the phone guide instead: [phone/README.md](phone/README.md) runs WARP over plain WireGuard to the same Karachi servers with the WG Tunnel app (38.8 / 37.2 Mbps on 2026-12-06).
 
 ## Disclaimer
 
