@@ -142,6 +142,39 @@ function Measure-WarpSpeed {
     return $null
 }
 
+function Measure-WarpUpload {
+    # Uploads ~2 MB to Cloudflare's speed test and returns Mbps.
+    param([int]$Bytes = 2000000, [int]$MaxTimeSec = 15)
+    $f = Join-Path $env:TEMP ('warppanel_up_{0}.bin' -f $Bytes)
+    if (-not (Test-Path $f) -or (Get-Item $f).Length -ne $Bytes) {
+        $buf = New-Object byte[] $Bytes
+        (New-Object System.Random).NextBytes($buf)
+        [System.IO.File]::WriteAllBytes($f, $buf)
+    }
+    $v = curl.exe -s --max-time $MaxTimeSec -o NUL -w '%{speed_upload}' -H 'Content-Type: application/octet-stream' --data-binary ('@' + $f) https://speed.cloudflare.com/__up 2>$null
+    $d = 0.0
+    if ([double]::TryParse(($v | Out-String).Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and $d -gt 0) {
+        return [math]::Round($d * 8 / 1e6, 1)
+    }
+    return $null
+}
+
+function Measure-WarpPingLoss {
+    # Pings a host through whatever route is active. Returns average ms of the replies and the loss in percent.
+    param([string]$Target = '1.1.1.1', [int]$Count = 10, [int]$TimeoutMs = 1500)
+    $p = New-Object System.Net.NetworkInformation.Ping
+    $ok = @()
+    for ($i = 0; $i -lt $Count; $i++) {
+        try { $r = $p.Send($Target, $TimeoutMs); if ($r.Status -eq 'Success') { $ok += [int]$r.RoundtripTime } } catch { }
+        Start-Sleep -Milliseconds 150
+    }
+    $p.Dispose()
+    [pscustomobject]@{
+        PingMs  = $(if ($ok.Count) { [int][math]::Round(($ok | Measure-Object -Average).Average) } else { $null })
+        LossPct = [math]::Round(100 * ($Count - $ok.Count) / $Count, 0)
+    }
+}
+
 function Wait-WarpConnected {
     # Waits until warp-cli says Connected AND the trace shows traffic going through WARP.
     # On DPI-filtered lines the client often fails a few HTTP/2 attempts first (seen: up to ~30 s).
@@ -176,6 +209,15 @@ function Set-WarpPakistanFix {
     if ($NoConnect) { return $null }
     Invoke-WarpCli -Arguments @('connect') -Queue $Queue | Out-Null
     $w = Wait-WarpConnected -Queue $Queue -TimeoutSec $TimeoutSec
+    if (-not $w.Ok) {
+        # After many quick server switches the daemon can stay on "Connecting".
+        # One clean disconnect + connect fixes it (seen 6 Dec 2026 after a 30-server test).
+        Write-PanelLog -Queue $Queue -Message "Still not connected on $Endpoint - one retry..."
+        Invoke-WarpCli -Arguments @('disconnect') -Queue $Queue | Out-Null
+        Start-Sleep -Seconds 3
+        Invoke-WarpCli -Arguments @('connect') -Queue $Queue | Out-Null
+        $w = Wait-WarpConnected -Queue $Queue -TimeoutSec 30
+    }
     if ($w.Ok) { Write-PanelLog -Queue $Queue -Message ("OK: warp={0} colo={1} loc={2} ({3}s)" -f $w.Trace.Warp, $w.Trace.Colo, $w.Trace.Loc, $w.Seconds) }
     else { Write-PanelLog -Queue $Queue -Message ("FAILED on {0}: {1}" -f $Endpoint, $w.Reason) }
     return $w
@@ -262,21 +304,35 @@ function Get-WarpSortedEndpoints {
             Endpoint = $e; Ok = $ok; Tested = [bool]$r; Index = $idx
             Protocol = (Split-WarpServer $e).Protocol
             Rank     = $(if ($ok) { 0 } elseif ($r) { 2 } else { 1 })
-            PingMs   = $(if ($ok -and $r.TunnelMs) { [int]$r.TunnelMs } else { $null })
+            # Ping: the 10-ping average through the tunnel if measured (new tests), else the tunnel's own estimate.
+            PingMs   = $(if ($ok -and $r.PingMs) { [int]$r.PingMs } elseif ($ok -and $r.TunnelMs) { [int]$r.TunnelMs } else { $null })
             WebMs    = $(if ($ok -and $r.LatencyMs) { [int]$r.LatencyMs } else { $null })
             Mbps     = $(if ($ok -and $null -ne $r.Mbps -and "$($r.Mbps)" -ne '') { [double]$r.Mbps } else { $null })
+            UpMbps   = $(if ($ok -and $null -ne $r.UpMbps -and "$($r.UpMbps)" -ne '') { [double]$r.UpMbps } else { $null })
+            LossPct  = $(if ($ok -and $null -ne $r.LossPct -and "$($r.LossPct)" -ne '') { [double]$r.LossPct } else { $null })
+            Colo     = $(if ($r) { [string]$r.Colo } else { '' })
         }
     }
-    return @($rows | Sort-Object Rank, @{ e = { if ($null -ne $_.Mbps) { -1 * $_.Mbps } else { 0 } } }, @{ e = { if ($_.PingMs) { $_.PingMs } else { 99999 } } }, @{ e = { if ($_.WebMs) { $_.WebMs } else { 99999 } } }, Index)
+    # Working servers first; inside them, servers that drop more than 5% of pings go last.
+    return @($rows | Sort-Object Rank, @{ e = { if ($_.LossPct -gt 5) { 1 } else { 0 } } }, @{ e = { if ($null -ne $_.Mbps) { -1 * $_.Mbps } else { 0 } } }, @{ e = { if ($_.PingMs) { $_.PingMs } else { 99999 } } }, @{ e = { if ($_.WebMs) { $_.WebMs } else { 99999 } } }, Index)
 }
 
 function Format-WarpEndpointLabel {
+    # Dropdown text, short so it fits the box: "WG 188.114.97.169:2408   KHI  41.4 / 9.7 Mbps  27 ms  0% loss"
+    # (city, download / upload, ping, packet loss). Older results without upload/loss show what they have.
     param($Row)
-    $name = Format-WarpServer $Row.Endpoint
+    $sv = Split-WarpServer $Row.Endpoint
+    $name = '{0} {1}' -f $(if ($sv.Protocol -eq 'WireGuard') { 'WG' } else { 'MASQUE' }), $sv.Endpoint
     if (-not $Row.Tested) { return ('{0}   not tested' -f $name) }
     if (-not $Row.Ok) { return ('{0}   failed' -f $name) }
-    $speed = if ($null -ne $Row.Mbps) { '{0} Mbps - ' -f $Row.Mbps } else { '' }
-    return ('{0}   {1}ping {2} ms - web {3} ms' -f $name, $speed, $Row.PingMs, $Row.WebMs)
+    $parts = @()
+    if ($Row.Colo) { $parts += $Row.Colo }
+    if ($null -ne $Row.Mbps) {
+        $parts += $(if ($null -ne $Row.UpMbps) { '{0} / {1} Mbps' -f $Row.Mbps, $Row.UpMbps } else { '{0} Mbps' -f $Row.Mbps })
+    }
+    if ($Row.PingMs) { $parts += ('{0} ms' -f $Row.PingMs) }
+    if ($null -ne $Row.LossPct) { $parts += ('{0}% loss' -f $Row.LossPct) }
+    return ('{0}   {1}' -f $name, ($parts -join '  '))
 }
 
 function Set-WarpTestLock {
@@ -322,9 +378,10 @@ function Connect-WarpFailover {
 }
 
 function Test-WarpEndpoint {
-    # Applies one server, waits for real traffic, measures page response, download speed and tunnel ping.
+    # Applies one server, waits for real traffic, then measures: page response, download, upload,
+    # ping + packet loss through the tunnel (10 pings to 1.1.1.1) and the tunnel's own ping/loss estimate.
     # Leaves WARP connected on that server.
-    param([Parameter(Mandatory)][string]$Endpoint, $Queue, [string]$Prefix = '', [int]$TimeoutSec = 25, [int]$SpeedBytes = 3000000)
+    param([Parameter(Mandatory)][string]$Endpoint, $Queue, [string]$Prefix = '', [int]$TimeoutSec = 25, [int]$SpeedBytes = 5000000, [int]$UploadBytes = 2000000)
     $sv = Split-WarpServer $Endpoint
     Invoke-WarpCli -Arguments @('disconnect') | Out-Null
     Invoke-WarpCli -Arguments @('tunnel', 'protocol', 'set', $sv.Protocol) | Out-Null
@@ -332,20 +389,25 @@ function Test-WarpEndpoint {
     Invoke-WarpCli -Arguments @('tunnel', 'endpoint', 'set', $sv.Endpoint) | Out-Null
     Invoke-WarpCli -Arguments @('connect') | Out-Null
     $w = Wait-WarpConnected -TimeoutSec $TimeoutSec
-    $ms = $null; $tun = $null; $mbps = $null
+    $ms = $null; $tun = $null; $mbps = $null; $up = $null; $pl = $null; $tloss = $null
     if ($w.Ok) {
         $null = Get-WebLatencyMs             # the first call also waits for DNS
         $ms = Get-WebLatencyMs
-        if ($SpeedBytes -gt 0) { $mbps = Measure-WarpSpeed -Bytes $SpeedBytes -MaxTimeSec 10 }
-        $tun = Get-WarpTunnelLatencyMs       # read last: the estimate is too high in the first seconds
+        $pl = Measure-WarpPingLoss
+        if ($SpeedBytes -gt 0) { $mbps = Measure-WarpSpeed -Bytes $SpeedBytes -MaxTimeSec 12 }
+        if ($UploadBytes -gt 0) { $up = Measure-WarpUpload -Bytes $UploadBytes -MaxTimeSec 12 }
+        $st = Get-WarpTunnelStats            # read last: the estimate is too high in the first seconds
+        if ($st.Latency -match '(\d+)') { $tun = [int]$Matches[1] }
+        if ($st.Loss -match '([\d.]+)') { $tloss = [double]$Matches[1] }
     }
     $res = [pscustomobject]@{
         Endpoint = $Endpoint; Protocol = $sv.Protocol; Ok = $w.Ok; ConnectSec = $w.Seconds; TunnelMs = $tun; LatencyMs = $ms; Mbps = $mbps
+        UpMbps = $up; PingMs = $(if ($pl) { $pl.PingMs } else { $null }); LossPct = $(if ($pl) { $pl.LossPct } else { $null }); TunnelLossPct = $tloss
         Colo = $(if ($w.Trace) { $w.Trace.Colo } else { '' }); Loc = $(if ($w.Trace) { $w.Trace.Loc } else { '' })
         Reason = $w.Reason; Tested = (Get-Date -Format 's')
     }
     $name = Format-WarpServer $Endpoint
-    $msg = if ($res.Ok) { '{0}OK   {1,-30} {2,5} Mbps  ping {3,4} ms  web {4,5} ms  {5} {6}' -f $Prefix, $name, $mbps, $tun, $ms, $res.Colo, $res.Loc } else { '{0}FAIL {1,-30} {2}' -f $Prefix, $name, $res.Reason }
+    $msg = if ($res.Ok) { '{0}OK   {1,-30} down {2} / up {3} Mbps  ping {4} ms  loss {5}%  web {6} ms  {7}' -f $Prefix, $name, $mbps, $up, $res.PingMs, $res.LossPct, $ms, $res.Colo } else { '{0}FAIL {1,-30} {2}' -f $Prefix, $name, $res.Reason }
     Write-PanelLog -Queue $Queue -Message $msg
     return $res
 }
@@ -395,54 +457,35 @@ function Test-WarpReach {
 }
 
 function Find-WarpBestEndpoint {
-    # 1) WireGuard servers first (on Pakistani lines they land in Cloudflare Karachi): real test of the first few.
-    # 2) MASQUE servers only if no WireGuard server gave GoodMbps: quick TLS check of all of them with WARP off
-    #    (a few seconds), then a real test of the fastest few.
-    # 3) Applies the fastest server and connects. Every result is saved at once, so a stopped test keeps them.
-    param([Parameter(Mandatory)][string[]]$Endpoints, $Queue, [int]$MaxWireGuard = 4, [int]$MaxMasque = 3, [double]$GoodMbps = 5)
+    # Tests EVERY server in the list, one by one: connect, then download, upload, ping and packet loss.
+    # WireGuard servers go first (on Pakistani lines they land in Cloudflare Karachi), MASQUE after.
+    # Every result is saved at once, so a stopped test keeps what it found. At the end the best server
+    # (lowest loss group first, then fastest download, then lowest ping) is applied and connected.
+    param([Parameter(Mandatory)][string[]]$Endpoints, $Queue)
     $before = Get-WarpCurrentServer
     Set-WarpTestLock
     try {
         Invoke-WarpCli -Arguments @('disconnect') | Out-Null
         Invoke-WarpCli -Arguments @('mode', 'warp') | Out-Null
-        $wg = @($Endpoints | Where-Object { $_ -like 'wg:*' } | Select-Object -First $MaxWireGuard)
-        $mq = @($Endpoints | Where-Object { $_ -notlike 'wg:*' })
-        $planned = $wg.Count + [math]::Min($MaxMasque, $mq.Count)
+        $all = @(@($Endpoints | Where-Object { $_ -like 'wg:*' }) + @($Endpoints | Where-Object { $_ -notlike 'wg:*' }))
         $results = @()
         $n = 0
-        if ($wg.Count) { Write-PanelLog -Queue $Queue -Message ('Step 1: testing {0} WireGuard servers (about 10-20 s each)...' -f $wg.Count) }
-        foreach ($e in $wg) {
+        Write-PanelLog -Queue $Queue -Message ('Testing all {0} servers: download, upload, ping and loss (about 30-45 s each, Stop keeps the results)...' -f $all.Count)
+        foreach ($e in $all) {
             $n++
-            $r = Test-WarpEndpoint -Endpoint $e -Queue $Queue -Prefix ('[{0}/{1}] ' -f $n, $planned)
+            Set-WarpTestLock          # keep the lock fresh on long runs
+            $r = Test-WarpEndpoint -Endpoint $e -Queue $Queue -Prefix ('[{0}/{1}] ' -f $n, $all.Count)
             $results += $r
             Save-WarpEndpointResults -Results @($r)
-        }
-        $goodWg = @($results | Where-Object { $_.Ok -and $_.Mbps -ge $GoodMbps })
-        if ($mq.Count -and $goodWg.Count) {
-            Write-PanelLog -Queue $Queue -Message ('WireGuard works well (up to {0} Mbps) - skipping the slower MASQUE servers.' -f ($goodWg | Measure-Object Mbps -Maximum).Maximum)
-        }
-        elseif ($mq.Count) {
-            Invoke-WarpCli -Arguments @('disconnect') | Out-Null
-            Write-PanelLog -Queue $Queue -Message ('Step 2: quick check of {0} MASQUE servers (WARP off, a few seconds)...' -f $mq.Count)
-            $up = @(Test-WarpReach -Endpoints $mq | Where-Object { $_.Ok } | Sort-Object { $_.TcpMs + $_.TlsMs })
-            $pick = @($up | Select-Object -First $MaxMasque | ForEach-Object { $_.Endpoint })
-            if (-not $pick.Count) { $pick = @($mq | Select-Object -First $MaxMasque) }
-            Write-PanelLog -Queue $Queue -Message ('{0} of {1} answered. Real test of {2}...' -f $up.Count, $mq.Count, $pick.Count)
-            foreach ($e in $pick) {
-                $n++
-                $r = Test-WarpEndpoint -Endpoint $e -Queue $Queue -Prefix ('[{0}/{1}] ' -f $n, $planned)
-                $results += $r
-                Save-WarpEndpointResults -Results @($r)
-            }
         }
         if ($results.Count) {
             $csv = Join-Path (Get-WarpPanelDataDir) ('endpoint_test_{0}.csv' -f (Get-Date -Format 'yyyy-MM-dd_HHmm'))
             $results | Export-Csv $csv -NoTypeInformation
         }
-        $ok = @($results | Where-Object { $_.Ok } | Sort-Object @{ e = { [double]$_.Mbps }; Descending = $true }, @{ e = { if ($_.LatencyMs) { $_.LatencyMs } else { 99999 } } })
+        $ok = @($results | Where-Object { $_.Ok } | Sort-Object @{ e = { if ($_.LossPct -gt 5) { 1 } else { 0 } } }, @{ e = { [double]$_.Mbps }; Descending = $true }, @{ e = { if ($_.PingMs) { $_.PingMs } else { 99999 } } })
         if ($ok.Count) {
             $b = $ok[0]
-            Write-PanelLog -Queue $Queue -Message ('Best: {0} - {1} Mbps, ping {2} ms ({3} of {4} worked). Connecting...' -f (Format-WarpServer $b.Endpoint), $b.Mbps, $b.TunnelMs, $ok.Count, $results.Count)
+            Write-PanelLog -Queue $Queue -Message ('Best: {0} - down {1} / up {2} Mbps, ping {3} ms, loss {4}% ({5} of {6} worked). Connecting...' -f (Format-WarpServer $b.Endpoint), $b.Mbps, $b.UpMbps, $b.PingMs, $b.LossPct, $ok.Count, $results.Count)
             Set-WarpPakistanFix -Endpoint $b.Endpoint -Queue $Queue | Out-Null
             return $b.Endpoint
         }
@@ -459,7 +502,7 @@ function Add-WarpHistory {
     param([Parameter(Mandatory)][ValidateSet('ok', 'off', 'problem', 'fix', 'fail', 'test')][string]$State)
     $f = Join-Path (Get-WarpPanelDataDir) 'history.csv'
     Add-Content $f ('{0},{1}' -f (Get-Date -Format 'yyyy-MM-ddTHH:mm'), $State)
-    if ((Get-Item $f).Length -gt 150KB) { Get-Content $f -Tail 4400 | Set-Content $f }
+    if ((Get-Item $f).Length -gt 150KB) { $keep = @(Get-Content $f -Tail 4400); Set-Content $f $keep }  # read fully first: piping into the same file locks it
 }
 
 function Get-WarpHistorySlots {

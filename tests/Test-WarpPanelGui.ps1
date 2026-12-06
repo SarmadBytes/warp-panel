@@ -1,8 +1,8 @@
 # Test-WarpPanelGui.ps1 - opens the real panel and clicks its buttons through Windows UI Automation.
 # Usage   : powershell -STA -ExecutionPolicy Bypass -File tests\Test-WarpPanelGui.ps1
-# Prereq  : WARP installed, WARP Panel closed. Internet drops on and off for about 5 minutes. Leaves WARP disconnected.
+# Prereq  : WARP installed, WARP Panel closed. Internet drops on and off for about 8-10 minutes. Leaves WARP disconnected.
 # Checks  : no auto-connect on open, Stop while connecting, details card, Test speed, Next server,
-#           Stop test (puts back the previous server), full server test (WireGuard first).
+#           Stop test (puts back the previous server), full server test (every server: down, up, ping, loss).
 
 param([int]$From = 1)   # -From 5 runs only the server-test checks (5-7)
 
@@ -93,15 +93,18 @@ try {
     Check 'Stop test: WARP off' ($s -eq 'Disconnected' -and (Get-WarpStatus).State -eq 'Disconnected') "panel=$s warp=$((Get-WarpStatus).State)"
     Check 'Stop test: previous server back' ($after -eq $before) "before=$before after=$after"
 
-    # 6. Full server test (WireGuard first), then the fastest is applied
+    # 6. Full server test (every server: download, upload, ping, loss), then the fastest is applied
     Click 'LinkFix'
     Start-Sleep 5
-    $s = WaitText 'HomeState' { param($v) $v -in @('Connected', 'Disconnected', 'Not working') -and (Text 'BtnMain') -ne 'Stop' } 240
+    $s = WaitText 'HomeState' { param($v) $v -in @('Connected', 'Disconnected', 'Not working') -and (Text 'BtnMain') -ne 'Stop' } 600
     $srv = Text 'DetServer'
     $r = Get-WarpEndpointResults
-    $wg = @($r.results | Where-Object { $_.Endpoint -like 'wg:*' -and $_.Mbps })
+    $wg = @($r.results | Where-Object { $_.Endpoint -like 'wg:*' -and $_.Mbps -and $null -ne $_.UpMbps -and $null -ne $_.LossPct })
+    $list = @(Get-WarpEndpointList -RepoRoot $Root)
+    $fresh = @($r.results | Where-Object { $list -contains $_.Endpoint -and $_.Tested -and ((Get-Date) - [datetime]$_.Tested).TotalMinutes -lt 15 })
     Check 'Full test connects to the fastest' ($s -eq 'Connected') "state=$s server=$srv"
-    Check 'WireGuard results saved with speed' ($wg.Count -ge 1) (($wg | ForEach-Object { '{0}={1} Mbps' -f $_.Endpoint, $_.Mbps }) -join ', ')
+    Check 'Results have down/up/ping/loss' ($wg.Count -ge 1) (($wg | Select-Object -First 3 | ForEach-Object { '{0}={1}/{2} Mbps {3} ms {4}%' -f $_.Endpoint, $_.Mbps, $_.UpMbps, $_.PingMs, $_.LossPct }) -join ', ')
+    Check 'Every server tested' ($fresh.Count -eq $list.Count) ('{0} of {1} servers tested in this run' -f $fresh.Count, $list.Count)
 
     # 7. Disconnect
     Click 'BtnMain'

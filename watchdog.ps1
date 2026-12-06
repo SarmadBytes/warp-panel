@@ -25,7 +25,7 @@ $state = @{ fails = 0; allFailed = $false }
 if (Test-Path $stateFile) { try { $j = Get-Content $stateFile -Raw | ConvertFrom-Json; $state.fails = [int]$j.fails; $state.allFailed = [bool]$j.allFailed } catch { } }
 function Save-State { $state | ConvertTo-Json | Set-Content $stateFile }
 
-if ((Test-Path $log) -and (Get-Item $log).Length -gt 200KB) { Get-Content $log -Tail 500 | Set-Content $log }
+if ((Test-Path $log) -and (Get-Item $log).Length -gt 200KB) { $keep = @(Get-Content $log -Tail 500); Set-Content $log $keep }  # read fully first: piping into the same file locks it
 
 function Start-Failover([string]$Why) {
     Write-PanelLog -File $log -Message "Failover: $Why"

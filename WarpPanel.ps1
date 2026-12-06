@@ -138,7 +138,7 @@ function Save-Settings { $Settings | ConvertTo-Json | Set-Content $SettingsFile 
           <DockPanel>
             <TextBlock x:Name="InfoFix" Style="{StaticResource Info}" DockPanel.Dock="Right" Margin="10,0,0,0"/>
             <Button x:Name="LinkFix" Style="{StaticResource Link}" Content="Fix my connection" DockPanel.Dock="Right"
-                    ToolTip="Tests the servers (WireGuard first), picks the fastest and connects. About 1-3 minutes. You can stop it."/>
+                    ToolTip="Tests every server (download, upload, ping, loss), picks the fastest and connects. About 3-5 minutes. You can stop it."/>
             <Button x:Name="LinkGame" Style="{StaticResource Link}" Content="Pause for gaming" HorizontalAlignment="Left"
                     ToolTip="Turns WARP off for low ping. Auto-fix leaves it off until you resume."/>
           </DockPanel>
@@ -166,7 +166,7 @@ function Save-Settings { $Settings | ConvertTo-Json | Set-Content $SettingsFile 
                   <TextBlock Style="{StaticResource CardTitle}" Text="Server"/>
                 </DockPanel>
                 <TextBlock x:Name="TestedText" Style="{StaticResource CardDesc}" Text="Not tested yet"/>
-                <ComboBox x:Name="ServerCombo" Margin="0,4,0,2" ToolTip="Pick a server - WARP switches to it and connects. Fastest first."/>
+                <ComboBox x:Name="ServerCombo" Margin="0,4,0,2" FontSize="13" ToolTip="Pick a server - WARP switches to it and connects. Fastest first. Each line: city, download / upload speed, ping, packet loss."/>
               </StackPanel>
             </DockPanel>
           </Border>
@@ -192,7 +192,7 @@ function Save-Settings { $Settings | ConvertTo-Json | Set-Content $SettingsFile 
             <DockPanel>
               <TextBlock Style="{StaticResource CardIcon}" Text="&#xE787;"/>
               <CheckBox x:Name="RetestBox" DockPanel.Dock="Right" VerticalAlignment="Center"/>
-              <StackPanel VerticalAlignment="Center"><TextBlock Style="{StaticResource CardTitle}" Text="Daily server test"/><TextBlock Style="{StaticResource CardDesc}" Text="Re-sort servers by ping every 24 h"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Style="{StaticResource CardTitle}" Text="Daily server test"/><TextBlock Style="{StaticResource CardDesc}" Text="Full server test every 24 h (internet drops 3-5 min)"/></StackPanel>
             </DockPanel>
           </Border>
           <Border Style="{StaticResource Card}">
@@ -247,7 +247,7 @@ function Save-Settings { $Settings | ConvertTo-Json | Set-Content $SettingsFile 
         <StackPanel>
           <TextBlock Text="Testing servers" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,8" TextWrapping="Wrap"/>
           <TextBlock TextWrapping="Wrap" Foreground="#555555" Margin="0,0,0,12"
-                     Text="WireGuard servers first, MASQUE servers only if needed. Your internet drops on and off for about 1-3 minutes. Then the fastest server is applied and WARP connects."/>
+                     Text="Every server is tested: download, upload, ping and packet loss (about 12 seconds each). Your internet drops on and off for about 3-5 minutes. Then the fastest server is applied and WARP connects."/>
           <ProgressBar IsIndeterminate="True" Height="6" Margin="0,0,0,10"/>
           <TextBlock x:Name="OverlayLine" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,14"/>
           <Button x:Name="BtnStopTest" Content="Stop test" Width="120" HorizontalAlignment="Center" ToolTip="Stops the test, puts back your previous server and leaves WARP off."/>
@@ -533,9 +533,9 @@ function Update-ServerList {
     $sel = -1
     for ($i = 0; $i -lt $rows.Count; $i++) {
         $r = $rows[$i]
-        $name = Format-WarpServer $r.Endpoint
-        $label = if ($r.Ok -and $null -ne $r.Mbps) { '{0} - {1}' -f $name, (Format-Mbps $r.Mbps) } elseif ($r.Ok) { '{0} - ping {1} ms' -f $name, $r.PingMs } elseif ($r.Tested) { "$name - failed" } else { "$name - not tested" }
-        if ($i -eq 0 -and $r.Ok) { $label = 'Best: ' + $label }
+        # e.g. "WireGuard 188.114.98.171:2408   KHI - down 25.6 / up 18.2 Mbps - ping 27 ms - loss 0%"
+        $label = Format-WarpEndpointLabel $r
+        if ($i -eq 0 -and $r.Ok) { $label = 'Best  ' + $label }
         $item = New-Object System.Windows.Controls.ComboBoxItem
         $item.Content = $label; $item.Tag = $r.Endpoint
         [void]$ui.ServerCombo.Items.Add($item)
@@ -568,7 +568,7 @@ function Start-FullTest([string]$Title) {
         $mbps = $null
         if ($best) { $mbps = Measure-WarpSpeed -MaxTimeSec 20; Write-PanelLog -Queue $q -Message ("Speed: {0} Mbps" -f $mbps) }
         $mbps
-    } @(, $list) -Overlay -HomeText 'Testing servers' -HomeSub 'About 1-3 minutes. Click Stop to cancel.' -Done { param($mbps) if ($mbps) { Save-SpeedResult $mbps } }
+    } @(, $list) -Overlay -HomeText 'Testing servers' -HomeSub 'About 3-5 minutes. Click Stop to cancel.' -Done { param($mbps) if ($mbps) { Save-SpeedResult $mbps } }
 }
 
 function Start-Connect([string]$Title = 'Connect') {
@@ -635,7 +635,7 @@ function Confirm-Panel([string]$Text, [string]$Title) {
 
 function Invoke-Fix {
     Show-Window
-    $ans = Confirm-Panel -Title 'Fix my connection' -Text "This tests the servers (WireGuard first), picks the fastest and connects.`n`nYour internet drops on and off for about 1-3 minutes. You can click Stop test at any time. Continue?"
+    $ans = Confirm-Panel -Title 'Fix my connection' -Text "This tests every server (download, upload, ping, loss), picks the fastest and connects.`n`nYour internet drops on and off for about 3-5 minutes. You can click Stop test at any time. Continue?"
     if ($ans -eq 'Yes') { Start-FullTest 'Fix my connection' }
 }
 
@@ -739,7 +739,7 @@ $ui.ServerCombo.Add_SelectionChanged({
     Start-Action "Use server $(Format-WarpServer $ep)" { param($q, $e) [void](Set-WarpPakistanFix -Endpoint $e -Queue $q -TimeoutSec 30) } @($ep) -HomeText 'Connecting' -HomeSub 'Switching server... Click Stop to cancel.'
 })
 $ui.LinkRetest.Add_Click({
-    $ans = Confirm-Panel -Title 'Re-test servers' -Text 'This tests the servers (WireGuard first). Your internet drops on and off for about 1-3 minutes. You can stop it. Continue?'
+    $ans = Confirm-Panel -Title 'Re-test servers' -Text 'This tests every server (download, upload, ping, loss). Your internet drops on and off for about 3-5 minutes. You can stop it. Continue?'
     if ($ans -eq 'Yes') { Start-FullTest 'Re-test all servers' }
 })
 $ui.FamilyCombo.Add_SelectionChanged({

@@ -65,6 +65,8 @@ Side note: websites still see your real country (`loc=PK`), whether the traffic 
 
 ![Home](docs/screenshot-home.png) ![Settings](docs/screenshot-settings.png)
 
+![Server list after a full test](docs/screenshot-servers.png)
+
 **Home** (same layout as the Cloudflare One Client): one button, the state, and a details card - server and protocol, city (Karachi / Singapore), the IP websites see, ping and packet loss, live download / upload speed, data used this session, last speed test. Links: **Test speed**, **Next server**, **Copy details**, **Pause for gaming**, **Fix my connection**.
 
 **Stop, always:** while anything runs (connecting, testing, switching server), the main button and the tray menu item are **Stop**. It ends the job at once and turns WARP off. A stopped server test puts back the server you had before and keeps the results it already measured.
@@ -78,7 +80,7 @@ Side note: websites still see your real country (`loc=PK`), whether the traffic 
 | Expert | Protocol (MASQUE / WireGuard), transport (HTTP/2 / HTTP/3), mode · **Speed test** · **Reset to recommended** (= the Pakistan fix) |
 | Diagnostics | Run any `warp-cli` command, live log, copy log |
 
-**Server test** (Fix my connection / Re-test): real test of the first 4 WireGuard servers - connect, page response, 3 MB download. Only if none gives 5 Mbps: a quick check of every MASQUE server with WARP off (TCP + TLS, a few seconds, all at once), then a real test of the fastest 3. The fastest server is applied and WARP connects. Usually 1-2 minutes.
+**Server test** (Fix my connection / Re-test): real test of **every** server in the list - connect, 10 pings (ping + packet loss), 5 MB download, 2 MB upload, page response. Each result shows in the server dropdown (e.g. `WG 188.114.97.169:2408   KHI  41.4 / 9.7 Mbps  27 ms  0% loss` = city, download / upload, ping, packet loss). The fastest server with low loss is applied and WARP connects. About 12 seconds per server, 3-5 minutes in all.
 
 **First start on a PC:** installs WARP if missing (official winget package), registers a free device (asks you first), runs the server test, applies the fastest server and connects. After that the panel never connects by itself unless you turn on **Connect when the panel opens**.
 
