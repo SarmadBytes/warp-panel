@@ -45,6 +45,31 @@ So the panel now tries **WireGuard on the Karachi addresses first** and keeps MA
 
 Since about 8 Dec the ISP also drops some plain WireGuard handshakes, so a connect can take one extra try. The panel retries once per server before it calls a server failed.
 
+**Update 2026-12-11 00:30–00:56 (same line, off-peak):**
+
+| Path | Lands in | Ping | Down / up | Notes |
+|---|---|---|---|---|
+| No WARP | - | 19 ms | 50.4 / 49 Mbps | |
+| **WireGuard `188.114.96.228:2371`** | **Karachi** | **25 ms** | **46.7 / 47 Mbps** | 93% of the line |
+| MASQUE HTTP/2, 15 IPs in `162.159.198.0/24` | - | - | - | **0 of 15 connect** ("Failed to perform happy eyeballs"), although 217 of 256 IPs pass a plain TLS handshake |
+| MASQUE HTTP/3, MASQUE on `188.114.96.228` / `162.159.193.218` | - | - | - | fail |
+
+In a later sweep, 7 of 13 WireGuard servers failed to connect in a row and then worked again a few minutes later. Treat a "Failed" row as "failed at that moment", not "dead".
+
+### DNS through WARP (2026-12-11, median lookup time)
+
+| DNS | Through WARP | Without WARP | Blocks adult | Blocks ads |
+|---|---|---|---|---|
+| WARP default (Cloudflare 1.1.1.1) | **28 ms** | 20 ms | no | no |
+| WARP + Families "malware" | **28 ms** | - | no | no |
+| WARP + Families "malware + adult" | **28 ms** | 27 ms (1.1.1.3) | **yes** | no |
+| Google 8.8.8.8 | 339 ms | 20 ms | no | no |
+| AdGuard DNS 94.140.14.14 | **746 ms** (spikes to 4 s) | 106 ms | no | **yes** |
+| AdGuard Family 94.140.14.15 | **639 ms** | 102 ms | **yes** | **yes** |
+
+- In the normal WARP mode the client answers DNS itself (Windows shows `127.0.2.2`) and resolves at Cloudflare inside the tunnel. The family filter (**Settings → Family DNS filter**) is free and adds no delay.
+- Using AdGuard with WARP is possible: switch WARP to mode `tunnel_only` and set Windows DNS to AdGuard (needs admin). But every new site waited 0.6–4 s for DNS in our test, so the panel does not offer it. For ad blocking, use an ad-blocking browser extension. For family filtering, use the built-in Families filter.
+
 ## The fix (works without this app)
 
 Run in PowerShell or Command Prompt. Best on 2026-12-10 - WireGuard through Cloudflare Karachi:

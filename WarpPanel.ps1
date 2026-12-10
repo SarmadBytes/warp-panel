@@ -863,7 +863,7 @@ $ui.LinkRetest.Add_Click({
 $ui.FamilyCombo.Add_SelectionChanged({
     if ($script:Sync -or -not $ui.FamilyCombo.SelectedItem) { return }
     $m = [string]$ui.FamilyCombo.SelectedItem.Tag
-    Start-Action "Content filter: $m" { param($q, $m) [void](Set-WarpFamilies -Mode $m -Queue $q) } @($m) -StopMode None
+    Start-Action "Family DNS filter: $m" { param($q, $m) [void](Set-WarpFamilies -Mode $m -Queue $q) } @($m) -StopMode None
 })
 $ExpertChanged = {
     if ($script:Sync) { return }
