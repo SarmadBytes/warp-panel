@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Parse every PowerShell file
-        shell: pwsh
+        shell: powershell
         run: |
           $bad = 0
           Get-ChildItem -Recurse -Include *.ps1,*.psm1 | ForEach-Object {
@@ -19,6 +19,9 @@ jobs:
             if ($e) { $bad += $e.Count; $e | ForEach-Object { Write-Host "::error file=$($_.Extent.File),line=$($_.Extent.StartLineNumber)::$($_.Message)" } }
           }
           if ($bad) { exit 1 }
-      - name: endpoints.json is valid JSON
-        shell: pwsh
-        run: Get-Content endpoints.json -Raw | ConvertFrom-Json | Out-Null
+      - name: Run offline core regressions and verify the approved catalog
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/Test-V2Core.ps1
+      - name: Run offline concurrent history regression
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/Test-HistoryConcurrency.ps1

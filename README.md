@@ -2,7 +2,7 @@
 
 A small Windows control panel for the **official Cloudflare WARP client**, made for networks where WARP stopped connecting because of deep packet inspection (DPI) — tested in Pakistan, November 2026.
 
-It does **not** replace WARP and does not use any third-party VPN. It only clicks the settings that `warp-cli` already has but the WARP app does not show: the tunnel endpoint, MASQUE over HTTP/2, and the protocol. Every button shows the exact `warp-cli` command and its output, so you can see what happens.
+The panel controls the official client through `warp-cli`. Open Settings → Diagnostics to see commands and their output.
 
 ![WARP Panel](docs/screenshot-home.png)
 
@@ -63,26 +63,21 @@ Side note: websites still see your real country (`loc=PK`), whether the traffic 
 
 ## What the panel adds
 
-![Home](docs/screenshot-home.png) ![Settings](docs/screenshot-settings.png)
+![Home with sample data](docs/screenshot-home.png)
 
-**Home** (same layout as the Cloudflare One Client): one button, the state, and a details card - server and protocol, city (Karachi / Singapore), the IP websites see, ping and packet loss, live download / upload speed, data used this session, last speed test. Links: **Test speed**, **Next server**, **Copy details**, **Pause for gaming**, **Fix my connection**.
-
-**Stop, always:** while anything runs (connecting, testing, switching server), the main button and the tray menu item are **Stop**. It ends the job at once and turns WARP off. A stopped server test puts back the server you had before and keeps the results it already measured.
-
-**Settings** (Windows 11 settings-card layout, one page, no scrolling):
-
-| Group | Setting |
+| Page | What you can do |
 |---|---|
-| Connection | **Server** - all servers (WireGuard and MASQUE) sorted by measured download speed, fastest first; Re-test · **Content filter** - Off / Malware / Malware + adult (1.1.1.1 for Families) |
-| Automatic | **Auto-fix** - every minute: reconnects if WARP drops, switches to the next server (fastest first, in a loop) if it stops carrying traffic. Never reconnects after you pause it · **Daily server test** · **Start with Windows** (tray) · **Connect when the panel opens** (off by default) |
-| Expert | Protocol (MASQUE / WireGuard), transport (HTTP/2 / HTTP/3), mode · **Speed test** · **Reset to recommended** (= the Pakistan fix) |
-| Diagnostics | Run any `warp-cli` command, live log, copy log |
+| Home | Connect or disconnect, see your route and traffic, run a download test, switch to the next server, copy details or pause for gaming. Tunnel latency and loss on Home are client estimates. |
+| Servers | Compare measured ping, loss, download and upload. Select a row, then click **Use selected server** to switch. **Test all servers** checks each configured route and connects to a verified winner. |
+| Settings | Set auto-fix, daily testing, startup, content filtering, protocol and mode. Open Diagnostics to run `warp-cli` and copy the log. |
 
-**Server test** (Fix my connection / Re-test): real test of the first 4 WireGuard servers - connect, page response, 3 MB download. Only if none gives 5 Mbps: a quick check of every MASQUE server with WARP off (TCP + TLS, a few seconds, all at once), then a real test of the fastest 3. The fastest server is applied and WARP connects. Usually 1-2 minutes.
+See the [server table](docs/screenshot-servers.png) and [settings page](docs/screenshot-settings.png). The screenshots use sample measurements.
 
-**First start on a PC:** installs WARP if missing (official winget package), registers a free device (asks you first), runs the server test, applies the fastest server and connects. After that the panel never connects by itself unless you turn on **Connect when the panel opens**.
+**Stop** is available in the shared progress bar and in the tray while a job runs. Stopping a route change or a server sweep restores the previous settings and leaves WARP paused. The server table keeps any rows measured before cancellation.
 
-**Tray:** coloured dot (green / amber / red / grey), right-click menu, and a Windows notification when auto-fix switches server. Closing the window keeps it in the tray; **Quit** from the tray menu exits.
+The first start reads the client and shows setup guidance. Connect explicitly from Home. Auto-connect and daily testing are optional. After a v4 upgrade, wait at least 24 hours before automatic testing. A fresh profile needs a completed manual test first. Full tests interrupt traffic and can take several minutes.
+
+The tray menu shows the connection state and route. It can open Servers, connect or disconnect, pause or resume for gaming, start a repair, and quit. Closing the window hides it in the tray.
 
 ## Install
 
@@ -100,10 +95,10 @@ If Windows blocks the files after download: right-click the ZIP → Properties �
 |---|---|
 | `Start-WarpPanel.cmd` | Launcher (no console window) |
 | `start-minimized.vbs` | Used by "Start with Windows" (opens in the tray) |
-| `WarpPanel.ps1` | The GUI |
+| `WarpPanel.ps1`, `lib/WarpPanel.xaml` | WPF event handling and layout |
 | `lib/WarpPanel.psm1` | All `warp-cli` logic (status, fix, endpoint test) |
 | `watchdog.ps1`, `watchdog-hidden.vbs` | Auto-failover check, run by the scheduled task `WarpPanel-Watchdog` |
-| `tests/` | `Test-WarpPanel.ps1` (every button's code on the real client) and `Test-WarpPanelGui.ps1` (clicks the real window: no auto-connect, Stop, details, Test speed, Next server, Stop test, full server test) |
+| `tests/` | `Test-WarpPanel.ps1` uses offline fixtures by default. `Test-WarpPanelGui.ps1 -Live` changes the installed client and requires separate approval and a local Windows desktop. |
 | `endpoints.json` | Server list: `wg:ip:port` = WireGuard, `ip:port` = MASQUE over HTTP/2. Put your own copy in `%LOCALAPPDATA%\WarpPanel\endpoints.json` to override |
 
 Logs and test reports: `%LOCALAPPDATA%\WarpPanel\`.
