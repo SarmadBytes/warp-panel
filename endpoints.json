@@ -1,21 +1,21 @@
 {
-  "note": "Servers tested from Lahore home fiber on 2026-12-06 (30 servers, each: connect, ping x10, 5 MB download, 2 MB upload). 'wg:' = WireGuard to 188.114.96.0/22 - lands in Cloudflare Karachi (KHI): ping 26-28 ms, 0% loss, 34-41 Mbps down, 9-15 Mbps up on every /24 and every port tested (2408, 500, 854, 894, 908, 1180, 1701, 2371, 3138, 4500, 7559, 8886). wg:162.159.193.x also lands in KHI. Plain ip:port = MASQUE over HTTP/2 to 162.159.198.0/24 - lands in Singapore (ping ~104 ms, ~19 Mbps when it connects; 3 of 4 failed to connect). Your ISP may differ - use 'Fix my connection'. Copy this file to %LOCALAPPDATA%\\WarpPanel\\endpoints.json to keep your own list.",
+  "note": "Servers tested from Lahore home fiber on 6 Dec 2026 (two independent live tests). wg: = WireGuard to 188.114.96.0/22 and 162.159.193.218 -> Cloudflare Karachi (KHI): ping 25-29 ms, 0% loss, 34-46 Mbps down, 5-14 Mbps up. Plain ip:port = MASQUE over HTTP/2 -> Singapore (~104 ms, 12-19 Mbps), backup only. Your ISP may differ - run the server test. Copy this file to %LOCALAPPDATA%\\WarpPanel\\endpoints.json to keep your own list.",
   "tested": "2026-12-06",
   "endpoints": [
-    "wg:188.114.97.169:2408",
-    "wg:188.114.96.1:2408",
-    "wg:188.114.96.228:854",
-    "wg:188.114.99.50:2408",
+    "wg:188.114.96.228:500",
+    "wg:188.114.96.228:1701",
+    "wg:188.114.96.228:4500",
+    "wg:188.114.96.228:2371",
     "wg:188.114.96.228:2408",
+    "wg:188.114.96.1:2408",
+    "wg:188.114.97.169:2408",
+    "wg:188.114.97.249:2408",
     "wg:188.114.98.171:2408",
     "wg:188.114.98.188:2408",
-    "wg:188.114.97.249:2408",
+    "wg:188.114.99.50:2408",
     "wg:188.114.99.124:2408",
-    "wg:188.114.96.228:500",
-    "wg:188.114.96.228:4500",
-    "wg:188.114.96.228:1701",
     "wg:162.159.193.218:2408",
-    "162.159.198.99:443",
-    "162.159.198.120:443"
+    "162.159.198.27:443",
+    "162.159.198.99:443"
   ]
 }

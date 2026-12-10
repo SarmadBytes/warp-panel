@@ -1,16 +1,12 @@
-# WarpPanel.ps1 - small Windows GUI for the official Cloudflare WARP client.
-# Home     : layout of the Cloudflare One Client home (ring, state, one button) + connection details (server, protocol,
-#            city, the IP sites see, ping / loss, live speed, data used, last speed test) + Test speed / Next server /
-#            Copy details. While anything runs, the main button (and the tray item) is "Stop".
-# Settings : Windows 11 settings-card layout on one page - Connection, Automatic, Expert, Diagnostics.
+﻿# WarpPanel.ps1 - WARP Panel 3.0, a small Windows GUI for the official Cloudflare WARP client.
+# Home, Servers and Settings stay in one native WPF window with a shared action bar.
 # Tray     : coloured dot + menu; notifications when auto-fix switches server. Closing the window keeps it in the tray.
-# Servers  : endpoints.json - 'wg:ip:port' = WireGuard, 'ip:port' = MASQUE over HTTP/2. The server test tries WireGuard
-#            first, checks MASQUE servers quickly with WARP off, really tests only the fastest, and can be stopped.
-# First start on a machine: tests the servers, applies the fastest and connects. Later it never connects by itself
-# unless "Connect when the panel opens" is on.
+# Servers  : the full test measures your line without WARP, then each configured route (4 parallel streams,
+#            6 s down + 6 s up, 10 pings), and reconnects to a verified winner.
+# First start leaves the connection as found. Fix my connection starts a test on request.
 #
 # Usage   : double-click Start-WarpPanel.cmd   (or: powershell -STA -ExecutionPolicy Bypass -File WarpPanel.ps1 [-Minimized])
-# Prereq  : Windows 10/11. WARP is installed / registered on first start if missing.
+# Prereq  : Windows 10/11, Windows PowerShell 5.1 and the official Cloudflare WARP client.
 
 param([switch]$Minimized)
 
@@ -19,253 +15,41 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 $Root = $PSScriptRoot
 $ModulePath = Join-Path $Root 'lib\WarpPanel.psm1'
 Import-Module $ModulePath -Force
+$AppVersion = '3.0'
 $TaskName = 'WarpPanel-Watchdog'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
 # ---------- one copy only ----------
 $script:Mutex = New-Object System.Threading.Mutex($false, 'Local\WarpPanelSingleInstance')
-if (-not $script:Mutex.WaitOne(0)) { [System.Windows.MessageBox]::Show('WARP Panel is already running (see the tray icon).', 'WARP Panel') | Out-Null; return }
-
-# ---------- WARP installed? ----------
-try { [void](Get-WarpCliPath) }
-catch {
-    $msg = "Cloudflare WARP is not installed.`n`nInstall the official Cloudflare WARP client now (winget package Cloudflare.Warp)? Windows will ask for admin permission."
-    if ([System.Windows.MessageBox]::Show($msg, 'WARP Panel', 'YesNo') -ne 'Yes') { return }
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        [System.Windows.MessageBox]::Show('winget is not available. Install WARP from https://1.1.1.1/ and open WARP Panel again.', 'WARP Panel') | Out-Null
-        Start-Process 'https://1.1.1.1/'; return
-    }
-    Start-Process winget -ArgumentList @('install', '--id', 'Cloudflare.Warp', '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements') -Wait
-    $t0 = Get-Date
-    while (((Get-Date) - $t0).TotalSeconds -lt 60) { try { [void](Get-WarpCliPath); break } catch { Start-Sleep 3 } }
-    try { [void](Get-WarpCliPath) } catch { [System.Windows.MessageBox]::Show('WARP install did not finish. Install it from https://1.1.1.1/ and open WARP Panel again.', 'WARP Panel') | Out-Null; return }
-}
-
-# ---------- WARP registered? ----------
-if (-not (Test-WarpRegistered)) {
-    $msg = "This device has no WARP registration yet.`n`nRegister a free WARP device now? This means you accept Cloudflare's terms:`nhttps://www.cloudflare.com/application/terms/"
-    if ([System.Windows.MessageBox]::Show($msg, 'WARP Panel', 'YesNo') -ne 'Yes') { return }
-    $r = Register-Warp
-    if (-not (Test-WarpRegistered)) { [System.Windows.MessageBox]::Show("Registration failed:`n" + $r.Output, 'WARP Panel') | Out-Null; return }
-}
+try { $ownsMutex = $script:Mutex.WaitOne(0) }
+catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
+if (-not $ownsMutex) { $script:Mutex.Dispose(); [System.Windows.MessageBox]::Show('WARP Panel is already running (see the tray icon).', 'WARP Panel') | Out-Null; return }
+try {
 
 # ---------- panel settings ----------
 $SettingsFile = Join-Path (Get-WarpPanelDataDir) 'settings.json'
-$Settings = @{ autoRetest = $true; firstRunDone = $false; gaming = $false; lastSpeed = $null; lastSpeedAt = $null; lastSpeedNote = ''; trayHintShown = $false; connectOnStart = $false }
+$Settings = @{ autoRetest = $false; firstRunDone = $false; gaming = $false; lastSpeed = $null; lastSpeedUp = $null; lastDirect = $null; lastDirectUp = $null; lastSpeedAt = $null; lastSpeedNote = ''; trayHintShown = $false; connectOnStart = $false; dailyBaseline = $null; dailyAttempt = $null }
 if (Test-Path $SettingsFile) {
     try {
         $j = Get-Content $SettingsFile -Raw | ConvertFrom-Json
         foreach ($k in @($Settings.Keys)) { if ($j.PSObject.Properties[$k]) { $Settings[$k] = $j.$k } }
     } catch { }
 }
-function Save-Settings { $Settings | ConvertTo-Json | Set-Content $SettingsFile }
+function Save-Settings { Write-WarpJson -Path $SettingsFile -Value $Settings }
 
-[xml]$Xaml = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="WARP Panel" Width="420" Height="680" ResizeMode="CanMinimize"
-        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="13" Background="#FAFAFA">
-  <Window.Resources>
-    <Style TargetType="Button">
-      <Setter Property="Padding" Value="12,4"/><Setter Property="MinHeight" Value="28"/>
-    </Style>
-    <Style x:Key="Icon" TargetType="Button">
-      <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="16"/><Setter Property="Width" Value="34"/>
-      <Setter Property="Height" Value="30"/><Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style x:Key="Link" TargetType="Button">
-      <Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Foreground" Value="#0067C0"/>
-      <Setter Property="Padding" Value="0"/><Setter Property="MinHeight" Value="0"/><Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style x:Key="Card" TargetType="Border">
-      <Setter Property="Background" Value="#FFFFFF"/><Setter Property="BorderBrush" Value="#E5E5E5"/><Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="6"/><Setter Property="Padding" Value="10,6"/><Setter Property="Margin" Value="0,0,0,4"/>
-    </Style>
-    <Style x:Key="CardIcon" TargetType="TextBlock">
-      <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="16"/><Setter Property="Width" Value="28"/>
-      <Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Foreground" Value="#444444"/>
-    </Style>
-    <Style x:Key="CardTitle" TargetType="TextBlock"><Setter Property="FontSize" Value="13"/></Style>
-    <Style x:Key="CardDesc" TargetType="TextBlock"><Setter Property="FontSize" Value="11"/><Setter Property="Foreground" Value="#666666"/><Setter Property="TextTrimming" Value="CharacterEllipsis"/></Style>
-    <Style x:Key="Group" TargetType="TextBlock"><Setter Property="FontSize" Value="12"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="2,8,0,4"/></Style>
-    <Style x:Key="Info" TargetType="TextBlock"><Setter Property="FontSize" Value="12"/><Setter Property="Foreground" Value="#555555"/></Style>
-    <Style x:Key="DetKey" TargetType="TextBlock"><Setter Property="FontSize" Value="12"/><Setter Property="Foreground" Value="#666666"/><Setter Property="Margin" Value="0,1,10,1"/></Style>
-    <Style x:Key="DetVal" TargetType="TextBlock"><Setter Property="FontSize" Value="12"/><Setter Property="Margin" Value="0,1,0,1"/><Setter Property="TextTrimming" Value="CharacterEllipsis"/></Style>
-  </Window.Resources>
-  <Grid>
-    <!-- ================= HOME (Cloudflare One Client pattern) ================= -->
-    <DockPanel x:Name="HomeView">
-      <Border DockPanel.Dock="Top" BorderBrush="#E5E5E5" BorderThickness="0,0,0,1" Padding="14,6,8,6">
-        <DockPanel>
-          <Button x:Name="BtnSettings" Style="{StaticResource Icon}" Content="&#xE713;" DockPanel.Dock="Right" ToolTip="Settings"/>
-          <TextBlock Text="WARP Panel" FontWeight="SemiBold" VerticalAlignment="Center"/>
-        </DockPanel>
-      </Border>
-      <StackPanel VerticalAlignment="Center" Margin="24,0,24,0">
-        <Border x:Name="Ring" Width="128" Height="128" CornerRadius="64" BorderThickness="6" BorderBrush="#BBBBBB" Background="White" HorizontalAlignment="Center">
-          <TextBlock x:Name="RingIcon" Text="&#xEA18;" FontFamily="Segoe MDL2 Assets" FontSize="48" Foreground="#BBBBBB" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-        </Border>
-        <TextBlock x:Name="HomeState" Text="Reading..." FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,14,0,0"/>
-        <TextBlock x:Name="HomeSub" Text=" " Foreground="#555555" FontSize="13" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="0,2,0,14"/>
-        <Button x:Name="BtnMain" Content="Connect" Width="170" Height="36" FontSize="14" HorizontalAlignment="Center"
-                ToolTip="Connect / Disconnect. While something runs it is Stop: ends the job and turns WARP off."/>
-        <Border Style="{StaticResource Card}" Margin="0,16,0,0" Padding="12,8">
-          <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
-            <TextBlock Grid.Row="0" Style="{StaticResource DetKey}" Text="Server"/>
-            <TextBlock Grid.Row="0" Grid.Column="1" x:Name="DetServer" Style="{StaticResource DetVal}" Text="-"/>
-            <TextBlock Grid.Row="1" Style="{StaticResource DetKey}" Text="Sites see"/>
-            <TextBlock Grid.Row="1" Grid.Column="1" x:Name="DetIp" Style="{StaticResource DetVal}" Text="-"/>
-            <TextBlock Grid.Row="2" Style="{StaticResource DetKey}" Text="Ping / loss"/>
-            <TextBlock Grid.Row="2" Grid.Column="1" x:Name="DetPing" Style="{StaticResource DetVal}" Text="-"/>
-            <TextBlock Grid.Row="3" Style="{StaticResource DetKey}" Text="Speed now"/>
-            <TextBlock Grid.Row="3" Grid.Column="1" x:Name="DetLive" Style="{StaticResource DetVal}" Text="-"/>
-            <TextBlock Grid.Row="4" Style="{StaticResource DetKey}" Text="This session"/>
-            <TextBlock Grid.Row="4" Grid.Column="1" x:Name="DetSession" Style="{StaticResource DetVal}" Text="-"/>
-            <TextBlock Grid.Row="5" Style="{StaticResource DetKey}" Text="Speed test"/>
-            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="DetSpeed" Style="{StaticResource DetVal}" Text="not run yet"/>
-          </Grid>
-        </Border>
-        <DockPanel Margin="2,6,2,0">
-          <Button x:Name="LinkCopy" Style="{StaticResource Link}" Content="Copy details" DockPanel.Dock="Right" ToolTip="Copies the details above."/>
-          <StackPanel Orientation="Horizontal">
-            <Button x:Name="LinkSpeed" Style="{StaticResource Link}" Content="Test speed" Margin="0,0,16,0" ToolTip="Downloads 10 MB through the current connection."/>
-            <Button x:Name="LinkNext" Style="{StaticResource Link}" Content="Next server" ToolTip="Switches to the next server in the list (fastest first) and connects."/>
-          </StackPanel>
-        </DockPanel>
-        <Border BorderBrush="#E5E5E5" BorderThickness="0,1,0,0" Margin="0,14,0,0" Padding="0,10,0,0">
-          <DockPanel>
-            <TextBlock x:Name="InfoFix" Style="{StaticResource Info}" DockPanel.Dock="Right" Margin="10,0,0,0"/>
-            <Button x:Name="LinkFix" Style="{StaticResource Link}" Content="Fix my connection" DockPanel.Dock="Right"
-                    ToolTip="Tests every server (download, upload, ping, loss), picks the fastest and connects. About 3-5 minutes. You can stop it."/>
-            <Button x:Name="LinkGame" Style="{StaticResource Link}" Content="Pause for gaming" HorizontalAlignment="Left"
-                    ToolTip="Turns WARP off for low ping. Auto-fix leaves it off until you resume."/>
-          </DockPanel>
-        </Border>
-      </StackPanel>
-    </DockPanel>
-
-    <!-- ================= SETTINGS (Windows 11 settings-card pattern, one page) ================= -->
-    <DockPanel x:Name="SettingsView" Visibility="Collapsed">
-      <Border DockPanel.Dock="Top" BorderBrush="#E5E5E5" BorderThickness="0,0,0,1" Padding="6,6,8,6">
-        <StackPanel Orientation="Horizontal">
-          <Button x:Name="BtnBack" Style="{StaticResource Icon}" Content="&#xE72B;" ToolTip="Back"/>
-          <TextBlock Text="Settings" FontWeight="SemiBold" VerticalAlignment="Center" Margin="4,0,0,0"/>
-        </StackPanel>
-      </Border>
-      <DockPanel Margin="14,0,14,12">
-        <StackPanel DockPanel.Dock="Top">
-          <TextBlock Style="{StaticResource Group}" Text="Connection"/>
-          <Border Style="{StaticResource Card}">
-            <DockPanel>
-              <TextBlock Style="{StaticResource CardIcon}" Text="&#xE774;" VerticalAlignment="Top" Margin="0,2,0,0"/>
-              <StackPanel>
-                <DockPanel>
-                  <Button x:Name="LinkRetest" Style="{StaticResource Link}" Content="Re-test" FontSize="11" DockPanel.Dock="Right" VerticalAlignment="Center"/>
-                  <TextBlock Style="{StaticResource CardTitle}" Text="Server"/>
-                </DockPanel>
-                <TextBlock x:Name="TestedText" Style="{StaticResource CardDesc}" Text="Not tested yet"/>
-                <ComboBox x:Name="ServerCombo" Margin="0,4,0,2" FontSize="13" ToolTip="Pick a server - WARP switches to it and connects. Fastest first. Each line: city, download / upload speed, ping, packet loss."/>
-              </StackPanel>
-            </DockPanel>
-          </Border>
-          <Border Style="{StaticResource Card}">
-            <DockPanel>
-              <TextBlock Style="{StaticResource CardIcon}" Text="&#xE71C;"/>
-              <ComboBox x:Name="FamilyCombo" DockPanel.Dock="Right" Width="140" VerticalAlignment="Center">
-                <ComboBoxItem Content="Off" Tag="off"/><ComboBoxItem Content="Malware" Tag="malware"/><ComboBoxItem Content="Malware + adult" Tag="full"/>
-              </ComboBox>
-              <StackPanel VerticalAlignment="Center"><TextBlock Style="{StaticResource CardTitle}" Text="Content filter"/><TextBlock Style="{StaticResource CardDesc}" Text="1.1.1.1 for Families"/></StackPanel>
-            </DockPanel>
-          </Border>
-
-          <TextBlock Style="{StaticResource Group}" Text="Automatic"/>
-          <Border Style="{StaticResource Card}">
-            <DockPanel>
-              <TextBlock Style="{StaticResource CardIcon}" Text="&#xE72C;"/>
-              <CheckBox x:Name="WatchdogBox" DockPanel.Dock="Right" VerticalAlignment="Center"/>
-              <StackPanel VerticalAlignment="Center"><TextBlock Style="{StaticResource CardTitle}" Text="Auto-fix"/><TextBlock Style="{StaticResource CardDesc}" Text="Reconnect and switch server if WARP breaks"/></StackPanel>
-            </DockPanel>
-          </Border>
-          <Border Style="{StaticResource Card}">
-            <DockPanel>
-              <TextBlock Style="{StaticResource CardIcon}" Text="&#xE787;"/>
-              <CheckBox x:Name="RetestBox" DockPanel.Dock="Right" VerticalAlignment="Center"/>
-              <StackPanel VerticalAlignment="Center"><TextBlock Style="{StaticResource CardTitle}" Text="Daily server test"/><TextBlock Style="{StaticResource CardDesc}" Text="Full server test every 24 h (internet drops 3-5 min)"/></StackPanel>
-            </DockPanel>
-          </Border>
-          <Border Style="{StaticResource Card}">
-            <DockPanel>
-              <TextBlock Style="{StaticResource CardIcon}" Text="&#xE7F8;"/>
-              <CheckBox x:Name="StartupBox" DockPanel.Dock="Right" VerticalAlignment="Center"/>
-              <StackPanel VerticalAlignment="Center"><TextBlock Style="{StaticResource CardTitle}" Text="Start with Windows"/><TextBlock Style="{StaticResource CardDesc}" Text="Runs in the tray"/></StackPanel>
-            </DockPanel>
-          </Border>
-          <Border Style="{StaticResource Card}">
-            <DockPanel>
-              <TextBlock Style="{StaticResource CardIcon}" Text="&#xE768;"/>
-              <CheckBox x:Name="ConnectOnStartBox" DockPanel.Dock="Right" VerticalAlignment="Center"/>
-              <StackPanel VerticalAlignment="Center"><TextBlock Style="{StaticResource CardTitle}" Text="Connect when the panel opens"/><TextBlock Style="{StaticResource CardDesc}" Text="Off = WARP connects only when you click Connect"/></StackPanel>
-            </DockPanel>
-          </Border>
-
-          <StackPanel Orientation="Horizontal">
-            <TextBlock Style="{StaticResource Group}" Text="Expert"/>
-            <TextBlock Text="  wrong values can stop WARP" FontSize="11" Foreground="#9A6700" Margin="0,8,0,4" VerticalAlignment="Bottom"/>
-          </StackPanel>
-          <Border Style="{StaticResource Card}">
-            <DockPanel>
-              <TextBlock Style="{StaticResource CardIcon}" Text="&#xE90F;"/>
-              <UniformGrid Columns="3">
-                <ComboBox x:Name="ProtoCombo" Margin="0,0,4,0" ToolTip="Tunnel protocol"><ComboBoxItem Content="MASQUE"/><ComboBoxItem Content="WireGuard"/></ComboBox>
-                <ComboBox x:Name="HttpCombo" Margin="0,0,4,0" ToolTip="MASQUE transport"><ComboBoxItem Content="h2-only"/><ComboBoxItem Content="h3-only"/><ComboBoxItem Content="h3-with-h2-fallback"/></ComboBox>
-                <ComboBox x:Name="ModeCombo" ToolTip="Mode"><ComboBoxItem Content="warp"/><ComboBoxItem Content="warp+doh"/><ComboBoxItem Content="doh"/><ComboBoxItem Content="proxy"/><ComboBoxItem Content="tunnel_only"/></ComboBox>
-              </UniformGrid>
-            </DockPanel>
-          </Border>
-          <UniformGrid Columns="2" Margin="0,2,0,0">
-            <Button x:Name="BtnSpeed" Content="Speed test" Margin="0,0,3,0"/>
-            <Button x:Name="BtnReset" Content="Reset to recommended" Margin="3,0,0,0" ToolTip="Fastest tested server (WireGuard, or MASQUE over HTTP/2) + full tunnel (the Pakistan fix)"/>
-          </UniformGrid>
-
-          <TextBlock Style="{StaticResource Group}" Text="Diagnostics"/>
-          <DockPanel Margin="0,0,0,4">
-            <Button x:Name="BtnCopy" Content="&#xE8C8;" FontFamily="Segoe MDL2 Assets" DockPanel.Dock="Right" Margin="4,0,0,0" Padding="8,4" ToolTip="Copy log"/>
-            <Button x:Name="BtnRun" Content="Run" DockPanel.Dock="Right" Margin="4,0,0,0"/>
-            <TextBox x:Name="CmdBox" FontFamily="Consolas" VerticalContentAlignment="Center" ToolTip="Any warp-cli arguments, e.g.: tunnel stats"/>
-          </DockPanel>
-        </StackPanel>
-        <TextBox x:Name="LogBox" IsReadOnly="True" FontFamily="Consolas" FontSize="11" TextWrapping="NoWrap"
-                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Background="#F0F0F0" BorderThickness="0"/>
-      </DockPanel>
-    </DockPanel>
-
-    <!-- ================= TEST OVERLAY ================= -->
-    <Border x:Name="Overlay" Background="#E6FAFAFA" Visibility="Collapsed">
-      <Border Background="White" BorderBrush="#D0D0D0" BorderThickness="1" CornerRadius="8" Padding="22" Margin="20" VerticalAlignment="Center">
-        <StackPanel>
-          <TextBlock Text="Testing servers" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,8" TextWrapping="Wrap"/>
-          <TextBlock TextWrapping="Wrap" Foreground="#555555" Margin="0,0,0,12"
-                     Text="Every server is tested: download, upload, ping and packet loss (about 12 seconds each). Your internet drops on and off for about 3-5 minutes. Then the fastest server is applied and WARP connects."/>
-          <ProgressBar IsIndeterminate="True" Height="6" Margin="0,0,0,10"/>
-          <TextBlock x:Name="OverlayLine" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,14"/>
-          <Button x:Name="BtnStopTest" Content="Stop test" Width="120" HorizontalAlignment="Center" ToolTip="Stops the test, puts back your previous server and leaves WARP off."/>
-        </StackPanel>
-      </Border>
-    </Border>
-  </Grid>
-</Window>
-'@
-
+[xml]$Xaml = Get-Content -LiteralPath (Join-Path $Root 'lib\WarpPanel.xaml') -Raw
 $Window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $Xaml))
 $ui = @{}
-$Xaml.SelectNodes('//*[@*[local-name()="Name"]]') | ForEach-Object { $n = $_.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml'); $ui[$n] = $Window.FindName($n) }
+$Xaml.SelectNodes('//*[@*[local-name()="Name"]]') | ForEach-Object {
+    $name = $_.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml')
+    $control = $Window.FindName($name)
+    if ($control) { $ui[$name] = $control }
+}
 
 # ---------- colours ----------
 $BrushConv = New-Object System.Windows.Media.BrushConverter
 function To-Brush([string]$c) { $BrushConv.ConvertFromString($c) }
-$C = @{ Green = '#1D9E75'; Amber = '#E8A317'; Red = '#D13438'; Gray = '#BBBBBB' }
+$C = @{ Green = '#57DFC5'; Amber = '#F8CA74'; Red = '#FFA3A6'; Gray = '#AFC5DC' }
 $Glyph = @{ Shield = [string][char]0xEA18; Game = [string][char]0xE7FC; Sync = [string][char]0xE895; Warn = [string][char]0xE7BA; Off = [string][char]0xE7E8 }
 $ColoNames = @{ SIN = 'Singapore'; KHI = 'Karachi'; LHE = 'Lahore'; ISB = 'Islamabad'; DXB = 'Dubai'; FRA = 'Frankfurt'; AMS = 'Amsterdam'; LHR = 'London'; BOM = 'Mumbai'; DEL = 'Delhi'; MCT = 'Muscat'; RUH = 'Riyadh'; JED = 'Jeddah'; DOH = 'Doha'; BAH = 'Bahrain'; HKG = 'Hong Kong'; NRT = 'Tokyo' }
 $CountryNames = @{ PK = 'Pakistan'; SA = 'Saudi Arabia'; AE = 'UAE'; GB = 'the UK'; US = 'the US'; IN = 'India'; QA = 'Qatar' }
@@ -274,10 +58,12 @@ $CountryNames = @{ PK = 'Pakistan'; SA = 'Saudi Arabia'; AE = 'UAE'; GB = 'the U
 function New-DotIcon([string]$hex) {
     $bmp = New-Object System.Drawing.Bitmap 16, 16
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = 'AntiAlias'
-    $g.FillEllipse((New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml($hex))), 1, 1, 14, 14)
-    $g.Dispose()
-    [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+    $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml($hex))
+    try {
+        $g.SmoothingMode = 'AntiAlias'
+        $g.FillEllipse($brush, 1, 1, 14, 14)
+        [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+    } finally { $brush.Dispose(); $g.Dispose(); $bmp.Dispose() }
 }
 $TrayIcons = @{ Green = New-DotIcon $C.Green; Amber = New-DotIcon $C.Amber; Red = New-DotIcon $C.Red; Gray = New-DotIcon $C.Gray }
 $Tray = New-Object System.Windows.Forms.NotifyIcon
@@ -286,14 +72,21 @@ $Tray.Text = 'WARP Panel'
 $Tray.Visible = $true
 $TrayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $MiStatus = $TrayMenu.Items.Add('Reading...'); $MiStatus.Enabled = $false
+$MiRoute = $TrayMenu.Items.Add('Reading the WARP client'); $MiRoute.Enabled = $false
 [void]$TrayMenu.Items.Add('-')
-$MiToggle = $TrayMenu.Items.Add('Connect')
+$MiOpen = $TrayMenu.Items.Add('Open WARP Panel')
+$MiServers = $TrayMenu.Items.Add('Servers')
+$MiToggle = $TrayMenu.Items.Add('Please wait'); $MiToggle.Enabled = $false
 $MiGame = $TrayMenu.Items.Add('Pause for gaming')
 $MiFix = $TrayMenu.Items.Add('Fix my connection')
 [void]$TrayMenu.Items.Add('-')
-$MiOpen = $TrayMenu.Items.Add('Open WARP Panel')
 $MiQuit = $TrayMenu.Items.Add('Quit')
 $Tray.ContextMenuStrip = $TrayMenu
+
+function Copy-PanelText([string]$value) {
+    try { [System.Windows.Clipboard]::SetText($value); return $true }
+    catch { Add-Log 'Clipboard is in use. Try Copy again.'; return $false }
+}
 
 function Show-Window { $Window.Show(); if ($Window.WindowState -eq 'Minimized') { $Window.WindowState = 'Normal' }; [void]$Window.Activate() }
 function Notify([string]$Title, [string]$Text) { $Tray.ShowBalloonTip(6000, $Title, $Text, [System.Windows.Forms.ToolTipIcon]::Info) }
@@ -318,8 +111,14 @@ $script:ConnectedSince = $null
 $script:TraceIp = ''
 $script:TraceIpWarp = $false
 $script:ActionJob = $null
+$ActionControls = 'LinkGame','LinkFix','LinkSpeed','LinkNext','LinkRetest','FamilyCombo','ProtoCombo','HttpCombo','ModeCombo','BtnReset','BtnRun'
+$script:ClientReady = $false
+$script:ClientPhase = ''
+$script:Config = $null
+$script:StartupConnect = $false
+$script:QuitPending = $false
+$script:TraceColo = ''
 $script:StopMode = 'None'
-$script:RestoreServer = ''
 $script:NicPrev = $null
 $script:AutoFixOn = $false
 $script:ServerRows = @()
@@ -328,6 +127,7 @@ $WdLog = Join-Path (Get-WarpPanelDataDir) 'watchdog.log'
 if (Test-Path $WdLog) { $script:WdLogSize = (Get-Item $WdLog).Length }
 
 function Add-Log([string]$m) {
+    if ($ui.LogBox.Text.Length -gt 64000) { $ui.LogBox.Text = $ui.LogBox.Text.Substring(32000) }
     $ui.LogBox.AppendText(('{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $m) + "`r`n")
     $ui.LogBox.ScrollToEnd()
 }
@@ -340,10 +140,34 @@ function Set-Home([string]$State, [string]$Sub, [string]$Tone, [string]$Icon, [s
     $ui.RingIcon.Foreground = To-Brush ($C[$Tone])
     $ui.RingIcon.Text = $Glyph[$Icon]
     if ($Button) { $ui.BtnMain.Content = $Button; $MiToggle.Text = $Button }
+    $ui.BtnMain.IsEnabled = $Button -ne 'Please wait'
+    $MiToggle.Enabled = $ui.BtnMain.IsEnabled
     $Tray.Icon = $TrayIcons[$Tone]
     $t = "WARP Panel - $State"; if ($t.Length -gt 63) { $t = $t.Substring(0, 63) }
     $Tray.Text = $t
     $MiStatus.Text = $State
+}
+
+function Show-Page([string]$Page) {
+    foreach ($name in 'Home','Servers','Settings') {
+        $active = $name -eq $Page
+        $ui[$name + 'View'].Visibility = if ($active) { 'Visible' } else { 'Collapsed' }
+        $button = switch ($name) { Home { $ui.BtnBack } Servers { $ui.BtnServers } Settings { $ui.BtnSettings } }
+        $button.Background = To-Brush $(if ($active) { '#DFECFC' } else { '#FFFFFF' })
+        $button.Foreground = To-Brush $(if ($active) { '#124A94' } else { '#173D67' })
+        [System.Windows.Automation.AutomationProperties]::SetHelpText($button, $(if ($active) { 'Current page' } else { '' }))
+    }
+    if ($Page -eq 'Servers') { Update-ServerList }
+}
+
+function Update-ActionControls {
+    $enabled = $script:ClientReady -and -not $script:Busy
+    foreach ($name in $ActionControls) { $ui[$name].IsEnabled = $enabled }
+    $ui.HttpCombo.IsEnabled = $enabled -and $script:Config.Protocol -eq 'MASQUE'
+    $ui.BtnUseServer.IsEnabled = $enabled -and [bool]$ui.ServerGrid.SelectedItem
+    $ui.BtnSetup.IsEnabled = -not $script:Busy
+    $MiFix.Enabled = $enabled
+    $MiGame.Enabled = $enabled
 }
 
 function Start-Background {
@@ -358,58 +182,111 @@ function Start-Background {
 }
 
 function Start-Action {
-    # A user action. Only one at a time, so commands never overlap. While it runs, the main button is "Stop".
-    # -StopMode Disconnect (connect / test / server changes): Stop turns WARP off and puts back the server set before.
-    # -StopMode None (speed test, content filter, warp-cli box, disconnect): Stop only ends the job.
-    param([string]$Title, [scriptblock]$Work, [object[]]$ArgList = @(), [switch]$Overlay, [string]$HomeText = 'Working', [string]$HomeSub = 'Click Stop to cancel.', [scriptblock]$Done = {}, [ValidateSet('Disconnect', 'None')][string]$StopMode = 'Disconnect')
+    param([string]$Title, [scriptblock]$Work, [object[]]$ArgList = @(),
+        [string]$HomeText = 'Working', [string]$HomeSub = 'Click Stop to cancel.',
+        [scriptblock]$Done = {}, [ValidateSet('Disconnect', 'None')][string]$StopMode = 'Disconnect',
+        [switch]$Resume, [switch]$RestoreMode)
     if ($script:Busy) { Add-Log 'Busy - wait for the current action to finish, or click Stop.'; return }
     $script:Busy = $true
     $script:ActionDone = $Done
     $script:ActionTitle = $Title
     $script:StopMode = $StopMode
-    $script:RestoreServer = $script:CurrentServer
+    $script:RestoreMode = [bool]$RestoreMode
+    $script:ActionState = [hashtable]::Synchronized(@{ Before = $null; WasConnected = $false; WasPaused = (Test-WarpPause); WasGaming = $Settings.gaming; Failed = $false; Cancelled = $false })
+    Set-WarpTestLock
+    Update-ActionControls
     Set-Home $HomeText $HomeSub 'Amber' 'Sync' 'Stop'
-    if ($Overlay) { $ui.OverlayLine.Text = ''; $ui.BtnStopTest.IsEnabled = $true; $ui.Overlay.Visibility = 'Visible' }
+    $ui.TestProgress.Value = 0
+    $ui.TestProgress.IsIndeterminate = $true
+    $ui.OverlayLine.Text = $Title
+    $ui.BtnStopTest.IsEnabled = $true
+    $ui.Overlay.Visibility = 'Visible'
+    $ui.ActionNotice.Visibility = 'Collapsed'
     Add-Log "--- $Title"
-    $script:ActionJob = Start-Background -Work $Work -ArgList (@(, $Queue) + $ArgList) -OnDone {
+    $script:ActionJob = Start-Background -ArgList @($Work.ToString(), $Queue, $ArgList, $script:ActionState, $StopMode, [bool]$Resume) -Work {
+        param($source, $queue, $jobArgs, $state, $stopMode, $resume)
+        $ErrorActionPreference = 'Stop'
+        $lease = $null
+        try {
+            $lease = Open-WarpFileLease (Join-Path (Get-WarpPanelDataDir) 'watchdog.run') -TimeoutMs 25000
+            if ($state.Cancelled) { return }
+            if ($stopMode -eq 'Disconnect') {
+                $state.WasConnected = (Get-WarpStatus).State -eq 'Connected'
+                $state.Before = Get-WarpConfig
+            }
+            if ($resume -and -not $state.Cancelled) { Set-WarpPause -Clear }
+            if (-not $state.Cancelled) { & ([scriptblock]::Create($source)) $queue @jobArgs }
+        } catch {
+            $state.Failed = $true
+            Write-PanelLog -Queue $queue -Message ('Error: ' + $_.Exception.Message)
+        } finally { if ($lease) { $lease.Dispose() } }
+    } -OnDone {
         param($val)
         $stopped = [bool]($script:ActionJob -and $script:ActionJob.Stopped)
-        $script:Busy = $false
+        $state = $script:ActionState
         $script:ActionJob = $null
-        $ui.Overlay.Visibility = 'Collapsed'
         if ($stopped) {
             Add-Log "--- Stopped: $($script:ActionTitle)"
-            if ($script:StopMode -eq 'Disconnect') {
-                # Once more after the job really ended: a command that was already running may have reconnected or changed the server.
-                [void](Start-Background -ArgList @($script:RestoreServer) -Work {
-                    param($restore)
-                    Invoke-WarpCli -Arguments @('disconnect') | Out-Null
-                    if ($restore) { Set-WarpPakistanFix -Endpoint $restore -NoConnect | Out-Null }
-                    Set-WarpTestLock -Clear
-                } -OnDone { Update-ServerList; Update-Status -WithTrace })
-            }
+            if ($script:StopMode -eq 'Disconnect') { Set-WarpPause; $Settings.gaming = $false; Save-Settings }
         }
-        else { try { & $script:ActionDone $val } catch { Add-Log ('UI error: ' + $_) } }
-        Update-ServerList; Update-Footer; Update-Status -WithTrace
+        elseif ($state.Failed) { Show-ActionNotice "$($script:ActionTitle) failed. See Settings > Diagnostics." }
+        if (($stopped -or $state.Failed) -and $state.Before) {
+            if ($stopped -or $state.WasPaused) { Set-WarpPause }
+            $ui.OverlayLine.Text = 'Restoring the previous WARP settings...'
+            [void](Start-Background -ArgList @($state.Before, $Queue, ($state.WasConnected -and -not $stopped), $script:RestoreMode) -Work {
+                param($restore, $q, $reconnect, $restoreMode)
+                try {
+                    Restore-WarpConfig -Config $restore -Queue $q -Reconnect:$reconnect -RestoreMode:$restoreMode
+                    $true
+                } catch { Write-PanelLog -Queue $q -Message ('Restore failed: ' + $_.Exception.Message); $false }
+            } -OnDone {
+                param($restored)
+                if (-not $restored) { Show-ActionNotice 'Could not restore WARP settings. See Settings > Diagnostics.' }
+                Complete-Action
+            })
+            return
+        }
+        if (-not $stopped -and -not $state.Failed) {
+            try {
+                if ($script:ActionResume) { $Settings.gaming = $false; Save-Settings }
+                & $script:ActionDone $val
+            } catch { Add-Log ('UI error: ' + $_) }
+        }
+        Complete-Action
     }
+    $script:ActionResume = [bool]$Resume
+}
+
+function Show-ActionNotice([string]$Message) {
+    $ui.ActionNoticeText.Text = $Message
+    $ui.ActionNotice.Visibility = 'Visible'
+}
+
+function Complete-Action {
+    Set-WarpTestLock -Clear
+    $script:Busy = $false
+    $script:LastTrace = [datetime]::MinValue
+    $ui.Overlay.Visibility = 'Collapsed'
+    Update-ActionControls
+    if ($script:QuitPending) { $script:Quitting = $true; $Window.Close(); return }
+    Update-ServerList; Update-Footer
+    Update-Status -WithTrace
 }
 
 function Stop-CurrentAction {
     # The Stop button / tray item / "Stop test". Ends the running job at once. For connect, test and server changes it
     # also turns WARP off and marks it paused, so nothing turns it back on by itself.
     $j = $script:ActionJob
-    if (-not $script:Busy -or -not $j) { Start-Disconnect 'Stop connecting'; return }
+    if (-not $script:Busy) { Start-Disconnect 'Stop connecting'; return }
+    if (-not $j) { return }
     if ($j.Stopped) { return }
     $j.Stopped = $true
+    $script:ActionState.Cancelled = $true
+    if ($script:StopMode -eq 'Disconnect') { Set-WarpPause }
     Add-Log 'Stopping...'
     Set-Home 'Stopping' 'Ending the job...' 'Amber' 'Sync' 'Please wait'
     $ui.BtnStopTest.IsEnabled = $false
     try { [void]$j.PS.BeginStop($null, $null) } catch { Add-Log ('Stop: ' + $_.Exception.Message) }
-    if ($script:StopMode -eq 'Disconnect') {
-        Set-WarpPause
-        $Settings.gaming = $false; Save-Settings
-        [void](Start-Background -Work { Invoke-WarpCli -Arguments @('disconnect') | Out-Null })
-    }
 }
 
 function Update-Status {
@@ -417,44 +294,101 @@ function Update-Status {
     if ($script:Polling) { return }
     $script:Polling = $true
     $doTrace = $WithTrace -or (((Get-Date) - $script:LastTrace).TotalSeconds -ge 30)
-    [void](Start-Background -ArgList @($doTrace) -Work {
-        param($doTrace)
-        $r = [ordered]@{ Status = Get-WarpStatus; Config = Get-WarpConfig; Stats = $null; Trace = $null; Paused = (Test-WarpPause) }
-        if ($r.Status.State -eq 'Connected') { $r.Stats = Get-WarpTunnelStats }
-        if ($doTrace) { $r.Trace = Get-WarpTrace -TimeoutSec 6 }
+    [void](Start-Background -ArgList @($doTrace,$script:LastState,$script:CurrentServer,$script:ClientReady) -Work {
+        param($doTrace,$previousState,$previousServer,$wasReady)
+        try { [void](Get-WarpCliPath -ErrorAction Stop) }
+        catch { return [pscustomobject]@{ Phase = 'Install' } }
+        $r = [ordered]@{ Phase = 'Ready'; Status = $null; Config = $null; Stats = $null; Trace = $null; Paused = (Test-WarpPause); Family = $null }
+        try {
+            $r.Status = Get-WarpStatus -ErrorAction Stop
+            if ($r.Status.Raw -match '(?i)missing registration|not registered|registration is missing') {
+                return [pscustomobject]@{ Phase = 'Register' }
+            }
+            if (-not $wasReady -and $r.Status.State -in 'Unable','Disconnected','Unknown') {
+                $registration = Invoke-WarpCli -Arguments @('registration','show')
+                if ($registration.Output -match '(?i)missing registration|not registered|registration is missing|no registration') {
+                    return [pscustomobject]@{ Phase = 'Register' }
+                }
+            }
+            $r.Config = Get-WarpConfig -ErrorAction Stop
+            if ($r.Status.State -eq 'Unknown') { throw 'Waiting for the WARP client service.' }
+        } catch { return [pscustomobject]@{ Phase = 'Waiting'; Reason = $_.Exception.Message } }
+        if (-not $wasReady -or $doTrace) { $r.Family = Get-WarpFamilies }
+        if ($r.Status.State -eq 'Connected' -and (Test-WarpTunnelMode $r.Config.Mode)) { $r.Stats = Get-WarpTunnelStats }
+        $id = ConvertTo-WarpServerId -Protocol $r.Config.Protocol -Endpoint $r.Config.Endpoint -MasqueHttp $r.Config.MasqueHttp
+        if ($r.Status.State -in 'Connected','Disconnected' -and ($doTrace -or $previousState -ne $r.Status.State -or $previousServer -ne $id)) {
+            $r.Trace = Get-WarpTrace -TimeoutSec 6
+        }
         [pscustomobject]$r
     } -OnDone {
         param($res)
         $script:Polling = $false
-        if (-not $res) { return }
+        if (-not $res -or $script:Busy) { return }
+        $script:ClientPhase = $res.Phase
+        $script:ClientReady = $res.Phase -eq 'Ready'
+        $ui.BtnSetup.Visibility = if ($res.Phase -in 'Install','Register') { 'Visible' } else { 'Collapsed' }
+        $ui.BtnSetup.Content = if ($res.Phase -eq 'Register') { 'Register device' } else { 'Install WARP' }
+        if (-not $script:ClientReady) {
+            $script:Config = $null
+            $script:LastState = $null
+            $script:CurrentServer = ''
+            $script:TraceOk = $null
+            $script:TraceIp = ''
+            $MiRoute.Text = 'WARP client unavailable'
+            $ui.ActiveServerText.Text = 'WARP client unavailable'
+            foreach ($name in 'DetServer','DetIp','DetPing','DetSession') { $ui[$name].Text = '-' }
+            switch ($res.Phase) {
+                Install { Set-Home 'Install WARP' 'Install the official Cloudflare client to connect from this panel.' 'Gray' 'Off' 'Please wait' }
+                Register { Set-Home 'Register this device' 'Cloudflare needs to register this device before it can connect.' 'Gray' 'Off' 'Please wait' }
+                default { Set-Home 'Waiting for WARP' 'The client service is unavailable. The panel will check again shortly.' 'Amber' 'Sync' 'Please wait' }
+            }
+            $ui.BtnMain.Visibility = 'Collapsed'
+            Update-ActionControls
+            return
+        }
+        $ui.BtnMain.Visibility = 'Visible'
         $s = $res.Status; $conf = $res.Config
+        $script:Config = $conf
+        Sync-ExpertCombos -Config $conf -Family $res.Family
         if ($res.Trace) {
             $script:LastTrace = Get-Date; $script:TraceOk = $res.Trace.Ok
-            if ($res.Trace.Loc) { $script:TraceLoc = $res.Trace.Loc }
+            $script:TraceLoc = $res.Trace.Loc; $script:TraceColo = $res.Trace.Colo
             if ($res.Trace.Ip) { $script:TraceIp = $res.Trace.Ip; $script:TraceIpWarp = [bool]$res.Trace.Ok } else { $script:TraceIp = '' }
+        } elseif ($s.State -ne $script:LastState) {
+            $script:TraceOk = $null
+            $script:TraceIp = ''
         }
-        $script:CurrentServer = ConvertTo-WarpServerId -Protocol $conf.Protocol -Endpoint $conf.Endpoint
+        $script:CurrentServer = ConvertTo-WarpServerId -Protocol $conf.Protocol -Endpoint $conf.Endpoint -MasqueHttp $conf.MasqueHttp
+        $route = if ($script:CurrentServer) { Format-WarpServer $script:CurrentServer } else { 'Automatic server' }
+        $MiRoute.Text = $route
+        $ui.ActiveServerText.Text = "Configured route: $route"
         if ($s.State -eq 'Connected' -and $script:LastState -and $script:LastState -ne 'Connected') { $script:ConnectedSince = Get-Date }
         if ($s.State -ne 'Connected') { $script:ConnectedSince = $null }
         $script:LastState = $s.State
         Update-Details -Status $s -Config $conf -Stats $res.Stats
 
-        if ($script:Busy) { return }
+        Update-ActionControls
         $gaming = ($Settings.gaming -and $res.Paused)
         $ui.LinkGame.Content = if ($gaming) { 'Resume WARP' } else { 'Pause for gaming' }
         $MiGame.Text = $ui.LinkGame.Content
         $help = if ($script:AutoFixOn) { 'Auto-fix is on it.' } else { 'Try Next server or Fix my connection.' }
         switch ($s.State) {
             'Connected' {
-                if ($script:TraceOk -eq $false) { Set-Home 'Not working' "WARP is up but no traffic passes. $help" 'Red' 'Warn' 'Disconnect' }
-                else { Set-Home 'Connected' 'Your Internet is private.' 'Green' 'Shield' 'Disconnect' }
+                if (-not (Test-WarpTunnelMode $conf.Mode)) { Set-Home 'Connected' "Client mode: $($conf.Mode)." 'Green' 'Shield' 'Disconnect' }
+                elseif ($null -eq $script:TraceOk) { Set-Home 'Checking traffic' 'Waiting for the Cloudflare route check.' 'Amber' 'Sync' 'Disconnect' }
+                elseif (-not $script:TraceOk) { Set-Home 'Route unverified' "Cloudflare did not confirm this tunnel. $help" 'Amber' 'Warn' 'Disconnect' }
+                else { Set-Home 'Connected' "Cloudflare confirmed WARP traffic." 'Green' 'Shield' 'Disconnect' }
             }
             'Connecting' { Set-Home 'Connecting' 'WARP is trying to connect. Click Stop to cancel.' 'Amber' 'Sync' 'Stop' }
             'Disconnected' {
                 if ($gaming) { Set-Home 'Paused for gaming' 'WARP is off for low ping.' 'Gray' 'Game' 'Connect' }
-                else { Set-Home 'Disconnected' 'Your Internet is not private.' 'Gray' 'Off' 'Connect' }
+                else { Set-Home 'Disconnected' 'WARP is off.' 'Gray' 'Off' 'Connect' }
             }
             default { Set-Home 'Not working' $(if ($s.Reason) { "$($s.Reason). $help" } else { $help }) 'Red' 'Warn' 'Disconnect' }
+        }
+        if ($script:StartupConnect) {
+            $script:StartupConnect = $false
+            if ($Settings.connectOnStart -and -not $res.Paused -and $s.State -eq 'Disconnected') { Start-Connect 'Start-up: connect' }
         }
     })
 }
@@ -472,13 +406,13 @@ function Update-Details {
     # Fills the details card from the last status poll (warp-cli settings, tunnel stats, Cloudflare trace).
     param($Status, $Config, $Stats)
     $up = $Status.State -eq 'Connected'
-    $colo = if ($up -and $Stats -and $Stats.Colo) { $Stats.Colo } else { '' }
+    $colo = if ($up -and $Stats -and $Stats.Colo) { $Stats.Colo } elseif ($up -and $script:TraceOk) { $script:TraceColo } else { '' }
     $city = if ($colo -and $ColoNames[$colo]) { $ColoNames[$colo] } else { $colo }
     $name = if ($script:CurrentServer) { Format-WarpServer $script:CurrentServer } else { "$($Config.Protocol) - automatic server" }
     $ui.DetServer.Text = if ($city) { "$name - $city" } else { $name }
     $ui.DetServer.ToolTip = $ui.DetServer.Text
     $country = if ($script:TraceLoc -and $CountryNames[$script:TraceLoc]) { $CountryNames[$script:TraceLoc] } elseif ($script:TraceLoc) { $script:TraceLoc } else { '' }
-    $ui.DetIp.Text = if ($script:TraceIp) { '{0} - {1} {2}' -f $country, $script:TraceIp, $(if ($script:TraceIpWarp) { '(WARP)' } else { '(your real IP)' }) } else { '-' }
+    $ui.DetIp.Text = if ($script:TraceIp) { '{0} - {1} {2}' -f $country, $script:TraceIp, $(if ($script:TraceIpWarp) { '(WARP)' } else { '(direct)' }) } else { '-' }
     $ui.DetPing.Text = if ($up -and $Stats -and $Stats.Latency) { '{0} - {1} loss' -f ($Stats.Latency -replace 'ms', ' ms'), $(if ($Stats.Loss) { $Stats.Loss } else { '?' }) } else { '-' }
     $ui.DetSession.Text = if ($up -and $Stats -and $Stats.Received) {
         '{0} {1}   {2} {3}{4}' -f [char]0x2193, $Stats.Received, [char]0x2191, $Stats.Sent, $(if ($script:ConnectedSince) { '   - ' + (Format-Duration ((Get-Date) - $script:ConnectedSince)) } else { '' })
@@ -503,104 +437,244 @@ function Update-LiveSpeed {
     $script:NicPrev = @{ T = $now; R = $st.BytesReceived; S = $st.BytesSent }
 }
 
+function Format-Pair($Down, $Up) {
+    # "31 / 25 Mbps" (down / up). Up may be missing on old results.
+    if ($null -eq $Down -or "$Down" -eq '') { return '-' }
+    if ($null -eq $Up -or "$Up" -eq '') { return (Format-Mbps ([double]$Down)) }
+    '{0} / {1}' -f ((Format-Mbps ([double]$Down)) -replace ' Mbps$', ''), (Format-Mbps ([double]$Up))
+}
+
 function Show-SpeedText {
-    if (-not $Settings.lastSpeed) { $ui.DetSpeed.Text = 'not run yet'; return }
-    $txt = Format-Mbps ([double]$Settings.lastSpeed)
-    if ($Settings.lastSpeedNote) { $txt += ' ' + $Settings.lastSpeedNote }
+    $legacyDirect = $Settings.lastSpeedNote -in @('direct', 'WARP off') -and $null -eq $Settings.lastDirect
+    $warp = if (-not $legacyDirect -and $Settings.lastSpeed) { Format-Pair $Settings.lastSpeed $Settings.lastSpeedUp }
+    $direct = if ($Settings.lastDirect) { Format-Pair $Settings.lastDirect $Settings.lastDirectUp } elseif ($legacyDirect) { Format-Mbps ([double]$Settings.lastSpeed) }
+    if (-not $warp -and -not $direct) { $ui.DetSpeed.Text = 'not run yet'; return }
+    $parts = @()
+    if ($warp) { $parts += "WARP $warp" }
+    if ($direct) { $parts += "no WARP $direct" }
+    $txt = $parts -join '  |  '
     if ($Settings.lastSpeedAt) {
         try { $t = [datetime]$Settings.lastSpeedAt; $txt += ' - ' + $(if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm') } else { $t.ToString('dd MMM HH:mm') }) } catch { }
     }
     $ui.DetSpeed.Text = $txt
-    $ui.BtnSpeed.Content = "Speed: $($Settings.lastSpeed) Mbps"
 }
 
-function Save-SpeedResult($v) {
-    $Settings.lastSpeed = $v
+function Save-SpeedResult($Result) {
+    $Settings.lastSpeed = if ($Result.Warp) { $Result.Warp.Mbps } else { $null }
+    $Settings.lastSpeedUp = if ($Result.Warp) { $Result.Warp.UpMbps } else { $null }
+    $Settings.lastDirect = if ($Result.Direct) { $Result.Direct.Mbps } else { $null }
+    $Settings.lastDirectUp = if ($Result.Direct) { $Result.Direct.UpMbps } else { $null }
     $Settings.lastSpeedAt = (Get-Date).ToString('o')
-    $Settings.lastSpeedNote = if ($script:LastState -eq 'Connected') { 'via WARP' } else { 'WARP off' }
+    $Settings.lastSpeedNote = if ($Result.Warp) { 'via WARP' } else { 'direct' }
     Save-Settings
     Show-SpeedText
 }
 
 # ---------- server list, footer ----------
 function Update-ServerList {
-    $rows = @(Get-WarpSortedEndpoints -RepoRoot $Root)
+    $catalogWarnings = @()
+    try { $rows = @(Get-WarpSortedEndpoints -RepoRoot $Root -WarningVariable catalogWarnings -WarningAction SilentlyContinue) }
+    catch { $ui.TestedText.Text = $_.Exception.Message; return }
     $script:ServerRows = $rows
     $script:BestEndpoint = if ($rows.Count -and $rows[0].Ok) { $rows[0].Endpoint } else { $null }
-    $cur = Get-WarpCurrentServer
-    $script:Sync = $true
-    $ui.ServerCombo.Items.Clear()
-    $sel = -1
-    for ($i = 0; $i -lt $rows.Count; $i++) {
-        $r = $rows[$i]
-        # e.g. "WireGuard 188.114.98.171:2408   KHI - down 25.6 / up 18.2 Mbps - ping 27 ms - loss 0%"
-        $label = Format-WarpEndpointLabel $r
-        if ($i -eq 0 -and $r.Ok) { $label = 'Best  ' + $label }
-        $item = New-Object System.Windows.Controls.ComboBoxItem
-        $item.Content = $label; $item.Tag = $r.Endpoint
-        [void]$ui.ServerCombo.Items.Add($item)
-        if ($r.Endpoint -eq $cur) { $sel = $i }
-    }
-    $ui.ServerCombo.SelectedIndex = $sel
-    $script:Sync = $false
+    $selected = $ui.ServerGrid.SelectedItem.Endpoint
+    $direct = Get-WarpDirectResult
+    $directDown = if ($direct -and $null -ne $direct.Mbps -and "$($direct.Mbps)" -ne '') { [double]$direct.Mbps } else { $null }
+    $ui.DirectText.Text = if ($direct -and ($null -ne $directDown -or $direct.PingMs)) {
+        $when = try { $t = [datetime]$direct.Tested; if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm') } else { $t.ToString('dd MMM HH:mm') } } catch { '' }
+        'Without WARP: {0}, ping {1} ms ({2}). "vs direct" = download through WARP as a share of this.' -f (Format-Pair $direct.Mbps $direct.UpMbps), $direct.PingMs, $when
+    } else { 'Without WARP: not measured yet. "Test all servers" and "Test speed" measure it.' }
+    $display = @(foreach ($r in $rows) {
+        [pscustomobject]@{
+            Endpoint = $r.Endpoint
+            Route = (Format-WarpServer $r.Endpoint) -replace '^WireGuard ', 'WG '
+            City = if ($r.Colo -and $ColoNames[$r.Colo]) { $ColoNames[$r.Colo] } elseif ($r.Colo) { $r.Colo } else { '-' }
+            Result = if ($r.Endpoint -eq $script:BestEndpoint) { 'Best' } elseif ($r.Ok) { 'Verified' } elseif ($r.Tested) { 'Failed' } else { 'Untested' }
+            Ping = if ($null -ne $r.PingMs) { "$($r.PingMs) ms" } else { '-' }
+            Loss = if ($null -ne $r.LossPct) { "$($r.LossPct)%" } else { '-' }
+            Down = if ($null -ne $r.Mbps) { "$($r.Mbps)" } else { '-' }
+            Up = if ($null -ne $r.UpMbps) { "$($r.UpMbps)" } else { '-' }
+            Share = if ($null -ne $r.Mbps -and $directDown -gt 0) { '{0}%' -f [int][math]::Round(100 * $r.Mbps / $directDown) } else { '-' }
+        }
+    })
+    $ui.ServerGrid.ItemsSource = $display
+    $ui.ServerGrid.SelectedItem = $display | Where-Object Endpoint -eq $selected | Select-Object -First 1
+    Update-ActionControls
     $age = Get-WarpResultsAgeHours
     $ok = @($rows | Where-Object Ok).Count
-    $ui.TestedText.Text = if ($null -eq $age) { "Not tested yet - $($rows.Count) servers" } else {
-        $t = [datetime](Get-WarpEndpointResults).tested
+    $tested = @($rows | Where-Object Tested).Count
+    $ui.TestedText.Text = if ($null -eq $age) { "$($rows.Count) servers  |  $tested tested  |  $ok verified" } else {
+        $t = [datetime](Get-WarpEndpointResults).fullTested
         $when = if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm') } else { $t.ToString('dd MMM') }
-        "Tested $when - $ok of $($rows.Count) servers work"
+        "Full test $when  |  $ok of $($rows.Count) verified"
+    }
+    $ui.TestedText.ToolTip = $null
+    if ($catalogWarnings.Count) {
+        $ui.TestedText.Text += '  |  Check your custom server list'
+        $ui.TestedText.ToolTip = $catalogWarnings -join "`n"
     }
 }
 
+function Test-OwnWatchdog($task) {
+    return ($task -and $task.Actions.Count -eq 1 -and $task.Actions[0].Execute -match '(?i)(^|\\)wscript(\.exe)?$' -and $task.Actions[0].Arguments -eq $WatchdogArgs)
+}
+
 function Update-Footer {
-    $script:AutoFixOn = [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
-    $ui.InfoFix.Text = if ($script:AutoFixOn) { 'Auto-fix on' } else { 'Auto-fix off' }
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $owned = Test-OwnWatchdog $task
+    $script:AutoFixOn = $owned -and $task.State -ne 'Disabled'
+    $script:Sync = $true
+    $ui.WatchdogBox.IsEnabled = (-not $task -or $owned)
+    $ui.WatchdogBox.IsChecked = $script:AutoFixOn
+    $otherTask = if ($task -and -not $owned) { Get-EntryFolder ([string]$task.Actions[0].Arguments) } else { $null }
+    $ui.InfoFix.Text = if ($otherTask) { 'Auto-fix belongs to another panel copy' } elseif ($script:AutoFixOn) { 'Auto-fix on' } else { 'Auto-fix off' }
+    $ui.AutoFixDetail.Text = if ($otherTask) { "Locked: the Windows task runs another copy ($otherTask). Click the button below to use this copy." } else { 'Recover the connection when WARP fails (checks every minute).' }
+    $ui.WatchdogBox.ToolTip = $ui.InfoFix.Text
+    $saved = (Get-ItemProperty $RunKey -Name 'WarpPanel' -ErrorAction SilentlyContinue).WarpPanel
+    $otherStart = if ($saved -and $saved -ne $StartCmd) { Get-EntryFolder ([string]$saved) } else { $null }
+    $ui.StartupBox.IsEnabled = -not $otherStart
+    $ui.StartupBox.IsChecked = $saved -eq $StartCmd
+    $ui.StartupBox.ToolTip = if ($otherStart) { 'Another panel copy owns the Windows startup entry' } else { 'Launch this copy at sign-in' }
+    $ui.StartupDetail.Text = if ($otherStart) { "Locked: Windows starts another copy at sign-in ($otherStart). Click the button below to use this copy." } else { 'Open in the system tray at sign-in.' }
+    $ui.BtnTakeOver.Visibility = if ($otherTask -or $otherStart) { 'Visible' } else { 'Collapsed' }
+    $script:Sync = $false
+}
+
+function Get-EntryFolder([string]$CommandLine) {
+    # Folder of the .vbs a startup entry or task points to, for the "another copy" message.
+    if ($CommandLine -match '"([^"]+\.vbs)"') { return (Split-Path -Parent $Matches[1]) }
+    return $CommandLine
+}
+
+function Invoke-TakeOver {
+    # Moves the Windows startup entry and the Auto-fix task from another panel copy (e.g. an older version) to this one.
+    # Keeps their on/off state: a disabled task stays disabled.
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $saved = (Get-ItemProperty $RunKey -Name 'WarpPanel' -ErrorAction SilentlyContinue).WarpPanel
+    $ans = Confirm-Panel -Title 'Use this copy' -Text "Windows starts or repairs WARP with another WARP Panel copy.`n`nUse this copy ($Root) for start-up and Auto-fix instead? The other copy is not deleted, it just stops starting by itself."
+    if ($ans -ne 'Yes') { return }
+    try {
+        if ($task -and -not (Test-OwnWatchdog $task)) {
+            $wasOn = $task.State -ne 'Disabled'
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+            if ($wasOn) { Install-Watchdog; Add-Log "Auto-fix now runs this copy (task '$TaskName')." }
+            else { Add-Log 'Removed the other copy''s Auto-fix task (it was off).' }
+        }
+        if ($saved -and $saved -ne $StartCmd) {
+            Set-ItemProperty $RunKey -Name 'WarpPanel' -Value $StartCmd -ErrorAction Stop
+            Add-Log 'Windows now starts this copy at sign-in.'
+        }
+    } catch { Add-Log ('Could not take over: ' + $_.Exception.Message); Show-ActionNotice 'Could not move start-up or Auto-fix to this copy. See Settings > Diagnostics.' }
+    Update-Footer
 }
 
 # ---------- actions ----------
 function Start-FullTest([string]$Title) {
-    Set-WarpPause -Clear
-    $Settings.gaming = $false; Save-Settings
-    $list = @(Get-WarpEndpointList -RepoRoot $Root)
+    if ($script:Busy) { return }
+    if (-not (Confirm-TunnelMode)) { return }
+    $list = @($script:ServerRows.Endpoint)
+    if (-not $list.Count) { Show-ActionNotice 'No servers are available to test.'; return }
     Start-Action $Title {
         param($q, $l)
         $best = Find-WarpBestEndpoint -Endpoints $l -Queue $q
-        $mbps = $null
-        if ($best) { $mbps = Measure-WarpSpeed -MaxTimeSec 20; Write-PanelLog -Queue $q -Message ("Speed: {0} Mbps" -f $mbps) }
-        $mbps
-    } @(, $list) -Overlay -HomeText 'Testing servers' -HomeSub 'About 3-5 minutes. Click Stop to cancel.' -Done { param($mbps) if ($mbps) { Save-SpeedResult $mbps } }
+        if ($best) { $best } else { $false }
+    } @(, $list) -Resume -HomeText 'Testing servers' -HomeSub 'Measuring the available routes. Click Stop to cancel.' -Done {
+        param($winner)
+        if ($winner) { Show-ActionNotice ("Connected to " + (Format-WarpServer $winner) + '. See Servers for results.') }
+        else {
+            if ($script:ActionState.WasPaused) { Set-WarpPause; $Settings.gaming = $script:ActionState.WasGaming; Save-Settings }
+            Show-ActionNotice 'No server passed final verification. See Servers for results.'
+        }
+    }
 }
 
 function Start-Connect([string]$Title = 'Connect') {
+    if ($script:Busy) { return }
     # Connect on the current server. If it carries no traffic within 25 s, try the next best servers (up to 6).
-    Set-WarpPause -Clear
-    $Settings.gaming = $false; Save-Settings
-    $list = @(Get-WarpSortedEndpoints -RepoRoot $Root | Where-Object { $_.Ok -or -not $_.Tested } | Select-Object -First 6 | ForEach-Object { $_.Endpoint })
+    $list = @($script:ServerRows | Where-Object { $_.Ok -or -not $_.Tested } | Select-Object -First 6 | ForEach-Object { $_.Endpoint })
     Start-Action $Title {
         param($q, $l)
-        Invoke-WarpCli -Arguments @('connect') -Queue $q | Out-Null
+        $mode = (Get-WarpConfig).Mode
+        Invoke-WarpCliChecked -Arguments @('connect') -Queue $q | Out-Null
+        if (-not (Test-WarpTunnelMode $mode)) { return }
         $w = Wait-WarpConnected -TimeoutSec 25
         if ($w.Ok) { Write-PanelLog -Queue $q -Message "OK: warp=$($w.Trace.Warp) colo=$($w.Trace.Colo) loc=$($w.Trace.Loc)"; return }
-        if (-not $l.Count) { Write-PanelLog -Queue $q -Message "Current server failed ($($w.Reason))."; return }
+        if (-not $l.Count) { throw "Current server failed ($($w.Reason))." }
         Write-PanelLog -Queue $q -Message "Current server failed ($($w.Reason)). Trying the next best servers - click Stop to give up."
-        [void](Connect-WarpFailover -Endpoints $l -After (Get-WarpCurrentServer) -Queue $q -TimeoutSec 25)
-    } @(, $list) -HomeText 'Connecting' -HomeSub 'Click Stop to cancel.'
+        if (-not (Connect-WarpFailover -Endpoints $l -After (Get-WarpCurrentServer) -Queue $q -TimeoutSec 25)) { throw 'No server connected.' }
+    } @(, $list) -Resume -HomeText 'Connecting' -HomeSub 'Click Stop to cancel.'
 }
 
 function Start-Disconnect([string]$Title = 'Disconnect', [switch]$Gaming) {
+    if ($script:Busy) { return }
     Set-WarpPause
     $Settings.gaming = [bool]$Gaming; Save-Settings
     $txt = if ($Gaming) { 'Pausing for gaming' } else { 'Disconnecting' }
-    Start-Action $Title { param($q) Invoke-WarpCli -Arguments @('disconnect') -Queue $q | Out-Null } -HomeText $txt -HomeSub 'Please wait...' -StopMode None
+    Start-Action $Title { param($q) Invoke-WarpCliChecked -Arguments @('disconnect') -Queue $q | Out-Null } -HomeText $txt -HomeSub 'Please wait...' -StopMode None
 }
 
 function Start-SpeedTest {
-    Start-Action 'Speed test (10 MB download)' {
-        param($q)
-        $v = Measure-WarpSpeed -MaxTimeSec 20; $ms = Get-WebLatencyMs
-        if ($v) { Write-PanelLog -Queue $q -Message ("Download {0} Mbps, web latency {1} ms" -f $v, $ms) } else { Write-PanelLog -Queue $q -Message 'Download failed - no traffic passes right now.' }
-        $v
-    } -HomeText 'Speed test' -HomeSub 'Downloading 10 MB... Click Stop to cancel.' -StopMode None -Done { param($v) if ($v) { Save-SpeedResult $v } }
+    # Measures WITH WARP (if it is connected), then turns WARP off for ~20 s to measure the line WITHOUT WARP,
+    # then reconnects. Same method as the server test: 4 parallel streams for 6 s each way + 10 pings.
+    if ($script:Busy) { return }
+    $viaWarp = $script:LastState -eq 'Connected' -and (Test-WarpTunnelMode $script:Config.Mode)
+    if ($viaWarp) {
+        $ans = Confirm-Panel -Title 'Test speed' -Text "This measures your speed through WARP, then turns WARP off for about 20 seconds to measure your line without WARP, then connects again.`n`nContinue?"
+        if ($ans -ne 'Yes') { return }
+    }
+    Start-Action 'Speed test: with and without WARP' {
+        param($q, $viaWarp)
+        $res = [ordered]@{ Warp = $null; Direct = $null }
+        if ($viaWarp) {
+            $tr = Get-WarpTrace -TimeoutSec 5
+            if ($tr.Ok) {
+                $null = Get-WebLatencyMs
+                $p = Measure-WarpPingLoss -Count 10
+                $res.Warp = [pscustomobject]@{ Mbps = (Measure-WarpSpeed); UpMbps = (Measure-WarpUpload); PingMs = $p.PingMs; LossPct = $p.LossPct; Colo = $tr.Colo }
+                Write-PanelLog -Queue $q -Message ('With WARP ({0}): down {1} / up {2} Mbps, ping {3} ms, loss {4}%.' -f $tr.Colo, $res.Warp.Mbps, $res.Warp.UpMbps, $p.PingMs, $p.LossPct)
+            } else { Write-PanelLog -Queue $q -Message 'Cloudflare did not confirm WARP traffic, so only the line without WARP is measured.' }
+            Invoke-WarpCliChecked -Arguments @('disconnect') -Queue $q | Out-Null
+        }
+        $res.Direct = Measure-WarpDirect -Queue $q
+        Save-WarpEndpointResults -Results @() -Direct $res.Direct
+        if ($viaWarp) {
+            Invoke-WarpCliChecked -Arguments @('connect') -Queue $q | Out-Null
+            $w = Wait-WarpConnected -TimeoutSec 40
+            if (-not $w.Ok) {
+                Invoke-WarpCliChecked -Arguments @('disconnect') -Queue $q | Out-Null
+                Start-Sleep -Milliseconds 750
+                Invoke-WarpCliChecked -Arguments @('connect') -Queue $q | Out-Null
+                $w = Wait-WarpConnected -TimeoutSec 30
+            }
+            if (-not $w.Ok) { throw "WARP did not reconnect after the test ($($w.Reason))." }
+            Write-PanelLog -Queue $q -Message "WARP is back on via $($w.Trace.Colo)."
+        }
+        [pscustomobject]$res
+    } @($viaWarp) -HomeText 'Speed test' -HomeSub 'With and without WARP, about 40 seconds. Click Stop to cancel.' -Done {
+        param($r)
+        if (-not $r) { return }
+        Save-SpeedResult $r
+        $msg = @()
+        if ($r.Warp) { $msg += "With WARP: $(Format-Pair $r.Warp.Mbps $r.Warp.UpMbps), $($r.Warp.PingMs) ms" }
+        if ($r.Direct) { $msg += "Without WARP: $(Format-Pair $r.Direct.Mbps $r.Direct.UpMbps), $($r.Direct.PingMs) ms" }
+        Show-ActionNotice ($msg -join '   |   ')
+    }
+}
+
+function Confirm-TunnelMode {
+    if (Test-WarpTunnelMode $script:Config.Mode) { return $true }
+    Show-ActionNotice 'This action needs a WARP tunnel mode. You can change the mode in Settings.'
+    return $false
+}
+
+function Start-SelectServer([string]$Endpoint, [string]$Title) {
+    if (-not $Endpoint -or $script:Busy -or -not (Confirm-TunnelMode)) { return }
+    Start-Action $Title {
+        param($q, $e)
+        if (-not (Test-WarpTunnelMode (Get-WarpConfig).Mode)) { throw 'The client is no longer in a WARP tunnel mode.' }
+        $result = Set-WarpPakistanFix -Endpoint $e -Queue $q -TimeoutSec 30
+        if (-not $result.Ok) { throw $result.Reason }
+    } @($Endpoint) -Resume -HomeText 'Connecting' -HomeSub "$(Format-WarpServer $Endpoint). Click Stop to cancel."
 }
 
 function Start-NextServer {
@@ -611,9 +685,7 @@ function Start-NextServer {
     $ids = @($rows | ForEach-Object { $_.Endpoint })
     $i = [array]::IndexOf($ids, [string]$script:CurrentServer)
     $next = $ids[($i + 1) % $ids.Count]
-    Set-WarpPause -Clear
-    $Settings.gaming = $false; Save-Settings
-    Start-Action "Next server: $(Format-WarpServer $next)" { param($q, $e) [void](Set-WarpPakistanFix -Endpoint $e -Queue $q -TimeoutSec 30) } @($next) -HomeText 'Connecting' -HomeSub "$(Format-WarpServer $next) - click Stop to cancel."
+    Start-SelectServer $next "Next server: $(Format-WarpServer $next)"
 }
 
 function Invoke-Main {
@@ -635,28 +707,38 @@ function Confirm-Panel([string]$Text, [string]$Title) {
 
 function Invoke-Fix {
     Show-Window
-    $ans = Confirm-Panel -Title 'Fix my connection' -Text "This tests every server (download, upload, ping, loss), picks the fastest and connects.`n`nYour internet drops on and off for about 3-5 minutes. You can click Stop test at any time. Continue?"
+    if ($script:Busy -or -not (Confirm-TunnelMode)) { return }
+    $ans = Confirm-Panel -Title 'Fix my connection' -Text "This tests every server (download, upload, ping, loss), picks the fastest and connects.`n`nThis can interrupt your connection for several minutes. You can click Stop test at any time. Continue?"
     if ($ans -eq 'Yes') { Start-FullTest 'Fix my connection' }
 }
 
 function Install-Watchdog {
-    $vbs = Join-Path $Root 'watchdog-hidden.vbs'
-    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('"{0}"' -f $vbs)
+    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $WatchdogArgs
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Description 'WARP Panel auto-fix' -Force | Out-Null
+    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($existing) {
+        if (-not (Test-OwnWatchdog $existing)) { throw 'Another installation owns the Windows task.' }
+        Enable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null
+        return
+    }
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Description 'WARP Panel auto-fix' -ErrorAction Stop | Out-Null
 }
 
 function Sync-ExpertCombos {
-    $cfg = Get-WarpConfig
+    param($Config, $Family)
+    $cfg = $Config
     $script:Sync = $true
-    $http = if ($cfg.MasqueHttp -match '^MASQUE \(HTTP/2\)$') { 'h2-only' } elseif ($cfg.MasqueHttp -match 'fallback') { 'h3-with-h2-fallback' } elseif ($cfg.MasqueHttp -match 'HTTP/3') { 'h3-only' } else { '' }
-    foreach ($pair in @(@($ui.ProtoCombo, $cfg.Protocol), @($ui.ModeCombo, $cfg.Mode.ToLower()), @($ui.HttpCombo, $http))) {
-        $pair[0].SelectedIndex = -1
-        foreach ($it in $pair[0].Items) { if ($it.Content -eq $pair[1]) { $pair[0].SelectedItem = $it } }
+    $http = Get-WarpHttpOption $cfg.MasqueHttp
+    $ui.HttpCombo.IsEnabled = -not $script:Busy -and $cfg.Protocol -eq 'MASQUE'
+    $mode = try { Get-WarpModeOption $cfg.Mode } catch { '' }
+    foreach ($pair in @(@($ui.ProtoCombo, $cfg.Protocol), @($ui.ModeCombo, $mode), @($ui.HttpCombo, $http))) {
+        $new = $pair[0].Items | Where-Object Content -eq $pair[1] | Select-Object -First 1
+        if ($pair[0].SelectedItem -ne $new) { $pair[0].SelectedItem = $new }
     }
-    $fam = Get-WarpFamilies
-    foreach ($it in $ui.FamilyCombo.Items) { if ($it.Tag -eq $fam) { $ui.FamilyCombo.SelectedItem = $it } }
+    if ($Family) {
+        foreach ($it in $ui.FamilyCombo.Items) { if ($it.Tag -eq $Family) { $ui.FamilyCombo.SelectedItem = $it } }
+    }
     $script:Sync = $false
 }
 
@@ -667,9 +749,17 @@ $script:Tick = 0
 $Timer.Add_Tick({
     $line = $null
     while ($Queue.TryDequeue([ref]$line)) {
+        if ($ui.LogBox.Text.Length -gt 64000) { $ui.LogBox.Text = $ui.LogBox.Text.Substring(32000) }
         $ui.LogBox.AppendText($line + "`r`n"); $ui.LogBox.ScrollToEnd()
-        if ($ui.Overlay.Visibility -eq 'Visible' -and $line -match '\[\d+/\d+\]|Best:|Step|answered|skipping|No server|Trying|Connected on|OK:|Speed:') { $ui.OverlayLine.Text = $line }
-        if ($script:Busy -and $line -match '\[(\d+)/(\d+)\]') { $ui.HomeSub.Text = "Testing server $($Matches[1]) of $($Matches[2])..." }
+        if ($ui.Overlay.Visibility -eq 'Visible' -and $line -match 'Best:|Trying|Connected on|Without WARP|With WARP|Measuring') { $ui.OverlayLine.Text = ($line -replace '^\d{2}:\d{2}:\d{2}\s+', '') }
+        if ($script:Busy -and $line -match '\[(\d+)/(\d+)\]\s+Connecting to (.*)') {
+            $ui.TestProgress.IsIndeterminate = $false
+            $ui.TestProgress.Maximum = [double]$Matches[2]
+            $ui.TestProgress.Value = [double]$Matches[1] - 1
+            $ui.OverlayLine.Text = "$($Matches[1]) of $($Matches[2])  |  $($Matches[3])"
+        } elseif ($script:Busy -and $line -match '\[(\d+)/(\d+)\]\s+\S+:\d+\s') {
+            $ui.TestProgress.Value = [double]$Matches[1]
+        }
     }
     foreach ($j in @($Jobs)) {
         if ($j.Handle.IsCompleted) {
@@ -688,12 +778,20 @@ $Timer.Add_Tick({
         # Notify when the background auto-fix did something
         if (Test-Path $WdLog) {
             $len = (Get-Item $WdLog).Length
+            if ($len -lt $script:WdLogSize) { $script:WdLogSize = 0 }
             if ($len -gt $script:WdLogSize) {
-                $fs = [System.IO.File]::Open($WdLog, 'Open', 'Read', 'ReadWrite'); [void]$fs.Seek($script:WdLogSize, 'Begin')
-                $new = (New-Object System.IO.StreamReader $fs).ReadToEnd(); $fs.Close()
+                $new = $null
+                try {
+                    $fs = [IO.File]::Open($WdLog, 'Open', 'Read', 'ReadWrite')
+                    try {
+                        [void]$fs.Seek($script:WdLogSize, 'Begin')
+                        $reader = New-Object IO.StreamReader $fs
+                        try { $new = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                    } finally { $fs.Dispose() }
+                } catch [IO.IOException] { return }
                 $script:WdLogSize = $len
                 foreach ($l in ($new -split "`r?`n")) {
-                    if ($l -match 'Connected on (\S+)') { Notify 'WARP fixed itself' ("Switched to server #{0}. Your Internet is private again." -f (($Matches[1] -split ':')[0] -split '\.')[-1]); Add-Log ('auto-fix: ' + $l) }
+                    if ($l -match 'Connected on (\S+)') { Notify 'WARP fixed itself' ("Connected through {0}." -f $Matches[1]); Add-Log ('auto-fix: ' + $l) }
                     elseif ($l -match 'Reconnected') { Notify 'WARP reconnected' 'WARP dropped and is back on.'; Add-Log ('auto-fix: ' + $l) }
                     elseif ($l -match 'All endpoints failed') { Notify 'WARP is not working' 'All servers failed. Auto-fix keeps trying every minute.'; Add-Log ('auto-fix: ' + $l) }
                 }
@@ -702,8 +800,11 @@ $Timer.Add_Tick({
     }
     if ($script:Tick % 240 -eq 0 -and -not $script:Busy) {   # every minute
         Update-Footer
-        $age = Get-WarpResultsAgeHours
-        if ($Settings.autoRetest -and $null -ne $age -and $age -ge 24 -and -not (Test-WarpPause)) { Start-FullTest 'Daily server test (last test is older than 24 hours)' }
+        if (Test-DailyDue) {
+            $Settings.dailyAttempt = (Get-Date).ToString('o')
+            Save-Settings
+            Start-FullTest 'Daily server test'
+        }
     }
 })
 
@@ -720,26 +821,43 @@ $ui.LinkCopy.Add_Click({
         "State: $($ui.HomeState.Text)",
         "Server: $($ui.DetServer.Text)",
         "Sites see: $($ui.DetIp.Text)",
-        "Ping / loss: $($ui.DetPing.Text)",
+        "Tunnel estimate: $($ui.DetPing.Text)",
         "Speed now: $($ui.DetLive.Text)",
         "This session: $($ui.DetSession.Text)",
         "Speed test: $($ui.DetSpeed.Text)"
     ) -join "`r`n"
-    [System.Windows.Clipboard]::SetText($t); Add-Log 'Details copied.'
+    if (Copy-PanelText $t) { Add-Log 'Details copied.' }
 })
-$ui.BtnSettings.Add_Click({ $ui.HomeView.Visibility = 'Collapsed'; $ui.SettingsView.Visibility = 'Visible'; Update-ServerList; Sync-ExpertCombos })
-$ui.BtnBack.Add_Click({ $ui.SettingsView.Visibility = 'Collapsed'; $ui.HomeView.Visibility = 'Visible' })
+$ui.BtnSettings.Add_Click({ Show-Page 'Settings' })
+$ui.BtnServers.Add_Click({ Show-Page 'Servers' })
+$ui.BtnBack.Add_Click({ Show-Page 'Home' })
+$ui.BtnDismissNotice.Add_Click({ $ui.ActionNotice.Visibility = 'Collapsed' })
+$ui.BtnDismissWelcome.Add_Click({
+    $Settings.firstRunDone = $true
+    Save-Settings
+    $ui.WelcomeCard.Visibility = 'Collapsed'
+})
+$ui.BtnSetup.Add_Click({
+    if ($script:ClientPhase -eq 'Install') { Start-Process 'https://1.1.1.1/'; return }
+    if ($script:ClientPhase -ne 'Register' -or $script:Busy) { return }
+    $answer = Confirm-Panel -Title 'Register this device' -Text "Register a free WARP device? This means you accept Cloudflare's terms.`n`nhttps://www.cloudflare.com/application/terms/"
+    if ($answer -eq 'Yes') {
+        Start-Action 'Register device' {
+            param($q)
+            $r = Register-Warp -Queue $q
+            if ($r.ExitCode -ne 0) { throw $r.Output }
+        } -StopMode None
+    }
+})
 
-# ---------- Settings events ----------
-$ui.ServerCombo.Add_SelectionChanged({
-    if ($script:Sync -or -not $ui.ServerCombo.SelectedItem) { return }
-    $ep = [string]$ui.ServerCombo.SelectedItem.Tag
-    if ($ep -eq $script:CurrentServer) { return }
-    Set-WarpPause -Clear; $Settings.gaming = $false; Save-Settings
-    Start-Action "Use server $(Format-WarpServer $ep)" { param($q, $e) [void](Set-WarpPakistanFix -Endpoint $e -Queue $q -TimeoutSec 30) } @($ep) -HomeText 'Connecting' -HomeSub 'Switching server... Click Stop to cancel.'
+# ---------- Servers and Settings events ----------
+$ui.ServerGrid.Add_SelectionChanged({ Update-ActionControls })
+$ui.BtnUseServer.Add_Click({
+    $ep = $ui.ServerGrid.SelectedItem.Endpoint
+    if ($ep) { Start-SelectServer $ep "Use server $(Format-WarpServer $ep)" }
 })
 $ui.LinkRetest.Add_Click({
-    $ans = Confirm-Panel -Title 'Re-test servers' -Text 'This tests every server (download, upload, ping, loss). Your internet drops on and off for about 3-5 minutes. You can stop it. Continue?'
+    $ans = Confirm-Panel -Title 'Re-test servers' -Text 'This tests every server (download, upload, ping, loss). This can interrupt your connection for several minutes. You can stop it. Continue?'
     if ($ans -eq 'Yes') { Start-FullTest 'Re-test all servers' }
 })
 $ui.FamilyCombo.Add_SelectionChanged({
@@ -749,38 +867,43 @@ $ui.FamilyCombo.Add_SelectionChanged({
 })
 $ExpertChanged = {
     if ($script:Sync) { return }
-    $p = $ui.ProtoCombo.Text; $h = $ui.HttpCombo.Text; $m = $ui.ModeCombo.Text
-    if ($ui.ProtoCombo.SelectedItem) { $p = $ui.ProtoCombo.SelectedItem.Content }
-    if ($ui.HttpCombo.SelectedItem) { $h = $ui.HttpCombo.SelectedItem.Content }
-    if ($ui.ModeCombo.SelectedItem) { $m = $ui.ModeCombo.SelectedItem.Content }
-    if (-not ($p -and $h -and $m)) { return }
-    Start-Action "Expert settings: $p / $h / $m" {
-        param($q, $p, $h, $m)
-        Invoke-WarpCli -Arguments @('tunnel', 'protocol', 'set', $p) -Queue $q | Out-Null
-        Invoke-WarpCli -Arguments @('tunnel', 'masque-options', 'set', $h) -Queue $q | Out-Null
-        Invoke-WarpCli -Arguments @('mode', $m) -Queue $q | Out-Null
-    } @($p, $h, $m)
+    $control = $this
+    if (-not $control.SelectedItem) { return }
+    $value = [string]$control.SelectedItem.Content
+    $arguments = switch ($control.Name) {
+        ProtoCombo { @('tunnel','protocol','set',$value) }
+        HttpCombo  { @('tunnel','masque-options','set',$value) }
+        ModeCombo  { @('mode',$value) }
+    }
+    Start-Action "Expert settings: $value" {
+        param($q, $a)
+        Invoke-WarpCliChecked -Arguments $a -Queue $q | Out-Null
+    } @(, $arguments) -RestoreMode:($control.Name -eq 'ModeCombo')
 }
 $ui.ProtoCombo.Add_SelectionChanged($ExpertChanged)
 $ui.HttpCombo.Add_SelectionChanged($ExpertChanged)
 $ui.ModeCombo.Add_SelectionChanged($ExpertChanged)
-$ui.BtnSpeed.Add_Click({ Start-SpeedTest })
 $ui.BtnReset.Add_Click({
-    $ep = if ($script:BestEndpoint) { $script:BestEndpoint } else { @(Get-WarpEndpointList -RepoRoot $Root)[0] }
-    Set-WarpPause -Clear; $Settings.gaming = $false; Save-Settings
-    Start-Action "Reset to recommended ($(Format-WarpServer $ep))" { param($q, $e) [void](Set-WarpPakistanFix -Endpoint $e -Queue $q) } @($ep) -HomeText 'Connecting' -Done { Sync-ExpertCombos }
+    $ep = if ($script:BestEndpoint) { $script:BestEndpoint } elseif ($script:ServerRows.Count) { $script:ServerRows[0].Endpoint }
+    if ($ep) { Start-SelectServer $ep "Use recommended server: $(Format-WarpServer $ep)" }
 })
 $ui.BtnRun.Add_Click({
     $t = $ui.CmdBox.Text.Trim() -replace '^warp-cli(\.exe)?\s*', ''
     if (-not $t) { Add-Log 'Type warp-cli arguments first, e.g.: tunnel stats'; return }
     $argsList = @([regex]::Matches($t, '"[^"]*"|\S+') | ForEach-Object { $_.Value.Trim('"') })
-    Start-Action "warp-cli $t" { param($q, $a) [void](Invoke-WarpCli -Arguments $a -Queue $q) } @(, $argsList) -StopMode None
+    Start-Action "warp-cli $t" { param($q, $a) [void](Invoke-WarpCliChecked -Arguments $a -Queue $q) } @(, $argsList) -StopMode None
 })
 $ui.CmdBox.Add_KeyDown({ if ($_.Key -eq 'Return') { $ui.BtnRun.RaiseEvent((New-Object System.Windows.RoutedEventArgs ([System.Windows.Controls.Button]::ClickEvent))) } })
-$ui.BtnCopy.Add_Click({ [System.Windows.Clipboard]::SetText($ui.LogBox.Text); Add-Log 'Log copied.' })
+$ui.BtnCopy.Add_Click({ if (Copy-PanelText $ui.LogBox.Text) { Add-Log 'Log copied.' } })
 
 # ---------- checkboxes ----------
 $StartCmd = 'wscript.exe "{0}"' -f (Join-Path $Root 'start-minimized.vbs')
+$WatchdogArgs = '"{0}"' -f (Join-Path $Root 'watchdog-hidden.vbs')
+if ($env:WARP_PANEL_DATA_DIR) {
+    $profileArgument = ' "{0}"' -f ((Get-WarpPanelDataDir).TrimEnd('\'))
+    $WatchdogArgs += $profileArgument
+    $StartCmd += $profileArgument
+}
 $script:Sync = $true
 $ui.WatchdogBox.IsChecked = [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
 $ui.RetestBox.IsChecked = [bool]$Settings.autoRetest
@@ -795,26 +918,41 @@ $ui.WatchdogBox.Add_Checked({
 })
 $ui.WatchdogBox.Add_Unchecked({
     if ($script:Sync) { return }
-    try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false; Add-Log 'Auto-fix OFF.' } catch { Add-Log ('Could not remove the task: ' + $_.Exception.Message) }
+    try {
+        $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($existing -and -not (Test-OwnWatchdog $existing)) { throw 'Another installation owns the Windows task.' }
+        if ($existing) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop }
+        Add-Log 'Auto-fix OFF.'
+    } catch { Add-Log ('Could not remove the task: ' + $_.Exception.Message) }
     Update-Footer
 })
 $ui.RetestBox.Add_Click({ $Settings.autoRetest = [bool]$ui.RetestBox.IsChecked; Save-Settings })
+$ui.BtnTakeOver.Add_Click({ Invoke-TakeOver })
 $ui.ConnectOnStartBox.Add_Click({
     $Settings.connectOnStart = [bool]$ui.ConnectOnStartBox.IsChecked; Save-Settings
     Add-Log $(if ($Settings.connectOnStart) { 'WARP connects when the panel opens.' } else { 'WARP connects only when you click Connect.' })
 })
 $ui.StartupBox.Add_Click({
-    if ($ui.StartupBox.IsChecked) { Set-ItemProperty $RunKey -Name 'WarpPanel' -Value $StartCmd; Add-Log 'Starts with Windows (in the tray).' }
-    else { Remove-ItemProperty $RunKey -Name 'WarpPanel' -ErrorAction SilentlyContinue; Add-Log 'No longer starts with Windows.' }
+    try {
+        $saved = (Get-ItemProperty $RunKey -Name 'WarpPanel' -ErrorAction SilentlyContinue).WarpPanel
+        if ($saved -and $saved -ne $StartCmd) { throw 'Another installation owns the startup entry.' }
+        if ($ui.StartupBox.IsChecked) { Set-ItemProperty $RunKey -Name 'WarpPanel' -Value $StartCmd -ErrorAction Stop; Add-Log 'Starts with Windows (in the tray).' }
+        elseif ($saved) { Remove-ItemProperty $RunKey -Name 'WarpPanel' -ErrorAction Stop; Add-Log 'No longer starts with Windows.' }
+    } catch { Add-Log ('Could not change startup: ' + $_.Exception.Message) }
+    Update-Footer
 })
 
 # ---------- tray events ----------
 $Tray.Add_MouseClick({ if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Show-Window } })
 $MiOpen.Add_Click({ Show-Window })
+$MiServers.Add_Click({ Show-Window; Show-Page 'Servers' })
 $MiToggle.Add_Click({ Invoke-Main })
 $MiGame.Add_Click({ Invoke-Game })
 $MiFix.Add_Click({ Invoke-Fix })
-$MiQuit.Add_Click({ $script:Quitting = $true; $Window.Close() })
+$MiQuit.Add_Click({
+    if ($script:Busy) { $script:QuitPending = $true; Stop-CurrentAction; return }
+    $script:Quitting = $true; $Window.Close()
+})
 
 # Closing the window = hide to tray. Quit from the tray menu exits.
 $Window.Add_Closing({
@@ -827,29 +965,40 @@ $Window.Add_Closing({
 $Window.Add_Closed({ $Timer.Stop(); $Tray.Visible = $false; $Tray.Dispose(); $Pool.Close(); $App.Shutdown() })
 
 # ---------- start-up flow ----------
-function Start-Up {
-    if (-not $Settings.firstRunDone) {
-        try { Install-Watchdog; $script:Sync = $true; $ui.WatchdogBox.IsChecked = $true; $script:Sync = $false; Add-Log 'Auto-fix turned on (first start).' } catch { Add-Log ('Could not create the auto-fix task: ' + $_.Exception.Message) }
-        $Settings.firstRunDone = $true; Save-Settings; Update-Footer
+function Test-DailyDue {
+    if (-not $script:ClientReady -or $script:LastState -ne 'Connected' -or -not (Test-WarpTunnelMode $script:Config.Mode)) { return $false }
+    if ($Settings.dailyAttempt) {
+        try { if (((Get-Date) - [datetime]$Settings.dailyAttempt).TotalHours -lt 24) { return $false } } catch { }
     }
-    $age = Get-WarpResultsAgeHours
-    if ($null -eq $age) { Add-Log 'First start on this PC - testing the servers.'; Show-Window; Start-FullTest 'First start: test the servers, apply the fastest, connect'; return }
-    if ($age -ge 24 -and $Settings.autoRetest) { Start-FullTest 'Daily server test (last test is older than 24 hours)'; return }
-    if (Test-WarpPause) { Add-Log 'WARP is paused. Click Connect to turn it on.'; return }
-    if (-not $Settings.connectOnStart) { Add-Log 'WARP connects only when you click Connect (Settings > Connect when the panel opens).'; return }
-    if ((Get-WarpStatus).State -ne 'Connected') { Start-Connect 'Start-up: connect' }
+    Test-WarpDailyDue -Enabled $Settings.autoRetest -LegacyBaseline $Settings.dailyBaseline -MinHours 18 -NightOnly
+}
+
+function Start-Up {
+    if (-not $Settings.firstRunDone) { $ui.WelcomeCard.Visibility = 'Visible' }
+    $savedResults = Get-WarpEndpointResults
+    if ($savedResults -and $savedResults.tested -and -not $savedResults.PSObject.Properties['fullTested'] -and -not $Settings.dailyBaseline) {
+        $Settings.dailyBaseline = (Get-Date).ToString('o')
+        Save-Settings
+        Add-Log 'Imported v4 results. The first daily test waits at least 24 hours.'
+    }
+    $script:StartupConnect = $Settings.connectOnStart
+    Update-Status -WithTrace
 }
 
 Show-SpeedText
-Sync-ExpertCombos
 Update-ServerList
 Update-Footer
-Add-Log ('WARP Panel started. warp-cli: ' + (Get-WarpCliPath))
+Show-Page 'Home'
+Update-ActionControls
+Add-Log "WARP Panel $AppVersion started from $Root."
 $Timer.Start()
-Update-Status -WithTrace
 
 $App = New-Object System.Windows.Application
 $App.ShutdownMode = 'OnExplicitShutdown'
 if (-not $Minimized) { $Window.Show() }
 $Window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::ApplicationIdle, [action]{ Start-Up }) | Out-Null
 [void]$App.Run()
+} finally {
+    $script:Mutex.ReleaseMutex()
+    $script:Mutex.Dispose()
+}
