@@ -79,7 +79,7 @@ try {
     Assert-Ui ($fixtureData.Clipboard -match '> warp-cli status') 'Copy log captures diagnostics'
     $ui.DiagnosticsPanel.IsExpanded = $false
     Click-Ui BtnServers
-    Assert-Ui ($ui.ServerGrid.Items.Count -eq 15) 'Servers shows all 15 approved rows'
+    Assert-Ui ($ui.ServerGrid.Items.Count -eq 13) 'Servers shows all 13 approved rows'
     $before = $fixtureData.Endpoint
     $ui.ServerGrid.SelectedIndex = 1
     Assert-Ui ($fixtureData.Endpoint -eq $before) 'Selecting a row does not switch WARP'
@@ -109,7 +109,7 @@ try {
     Click-Ui BtnServers
     $fixtureData.DelayTransfer = $true
     Click-Ui LinkRetest
-    Wait-Ui { $script:Busy -and $ui.Overlay.Visibility -eq 'Visible' -and $ui.OverlayLine.Text -match '^1 of 15' } 'Sweep progress stays visible from Servers'
+    Wait-Ui { $script:Busy -and $ui.Overlay.Visibility -eq 'Visible' -and $ui.OverlayLine.Text -match '^1 of 13' } 'Sweep progress stays visible from Servers'
     Click-Ui BtnSettings
     Click-Ui BtnStopTest
     Wait-Ui { -not $script:Busy -and $fixtureData.State -eq 'Disconnected' -and (Test-WarpPause) } 'Shared Stop works from Settings and pauses WARP'
@@ -140,7 +140,7 @@ try {
     Click-Ui BtnServers
     Click-Ui LinkRetest
     Wait-Ui { -not $script:Busy -and -not $script:Polling -and [bool](Get-WarpEndpointResults).fullTested } 'Full simulated sweep saves a verified winner' 35
-    Assert-Ui (@((Get-WarpEndpointResults).results).Count -eq 15) 'Full sweep writes one row per approved server'
+    Assert-Ui (@((Get-WarpEndpointResults).results).Count -eq 13) 'Full sweep writes one row per approved server'
     Assert-Ui ($fixtureData.Mode -eq 'WarpWithDnsOverHttps') 'Full sweep keeps the original tunnel mode'
     Assert-Ui ($ui.ServerGrid.Items[0].Result -eq 'Best') 'Saved winner is visible in the server table'
     $watchdog = Join-Path $Root 'watchdog.ps1'

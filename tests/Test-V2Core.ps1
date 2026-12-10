@@ -33,13 +33,13 @@ try {
         Assert-Core ($block.Success -and (($catalogText -replace "\r","") -ceq ($block.Groups[1].Value -replace "\r",""))) 'Approved catalog note and server order match exactly'
     }
     $list = @(Get-WarpEndpointList -RepoRoot $root)
-    Assert-Core ($list.Count -eq 15 -and @($list -like 'wg:*').Count -eq 13) 'Catalog loads 13 WireGuard and two MASQUE routes'
+    Assert-Core ($list.Count -eq 13 -and @($list -like 'wg:*').Count -eq 13) 'Catalog loads the 13 WireGuard Karachi routes tested on 10 Dec 2026'
     $override = Join-Path (Get-WarpPanelDataDir) 'endpoints.json'
     Write-WarpJson -Path $override -Value @{endpoints=@('invalid','wg:192.0.2.1:2408','wg:192.0.2.1:2408','[2001:db8::1]:443')}
     $valid = @(Get-WarpEndpointList -RepoRoot $root -WarningAction SilentlyContinue)
     Assert-Core (($valid -join ',') -eq 'wg:192.0.2.1:2408,[2001:db8::1]:443') 'Custom catalog keeps valid unique rows despite an invalid row'
     Write-WarpJson -Path $override -Value @{endpoints=@('invalid')}
-    Assert-Core (@(Get-WarpEndpointList -RepoRoot $root -WarningAction SilentlyContinue).Count -eq 15) 'An all-invalid override falls back to the shipped catalog'
+    Assert-Core (@(Get-WarpEndpointList -RepoRoot $root -WarningAction SilentlyContinue).Count -eq 13) 'An all-invalid override falls back to the shipped catalog'
     $now = Get-Date
     $legacy = @{tested=$now.AddDays(-5).ToString('o'); results=@()}
     Write-WarpJson -Path (Get-WarpResultsFile) -Value $legacy

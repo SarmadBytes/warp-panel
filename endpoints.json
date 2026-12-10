@@ -1,21 +1,19 @@
 {
-  "note": "Servers tested from Lahore home fiber on 6 Dec 2026 (two independent live tests). wg: = WireGuard to 188.114.96.0/22 and 162.159.193.218 -> Cloudflare Karachi (KHI): ping 25-29 ms, 0% loss, 34-46 Mbps down, 5-14 Mbps up. Plain ip:port = MASQUE over HTTP/2 -> Singapore (~104 ms, 12-19 Mbps), backup only. Your ISP may differ - run the server test. Copy this file to %LOCALAPPDATA%\\WarpPanel\\endpoints.json to keep your own list.",
-  "tested": "2026-12-06",
+  "note": "Servers tested from Lahore home fiber (WARP+ account) on 10 Dec 2026 with WARP Panel 3.0: all 13 are WireGuard to Cloudflare Karachi (KHI), ping 25-28 ms, 29-32 Mbps down and 17-32 Mbps up on a line that gives 29-34 Mbps without WARP (4 parallel streams, 6 s each way). MASQUE over HTTP/2 (162.159.198.x, Singapore) failed on 8 and 10 Dec and is no longer in the default list; add it back in your own copy if WireGuard is blocked on your line. Port 500/4500 on other 188.114.x addresses also failed. Your ISP may differ - run the server test. Copy this file to %LOCALAPPDATA%\\WarpPanel\\endpoints.json to keep your own list.",
+  "tested": "2026-12-10",
   "endpoints": [
-    "wg:188.114.96.228:500",
-    "wg:188.114.96.228:1701",
     "wg:188.114.96.228:4500",
     "wg:188.114.96.228:2371",
+    "wg:188.114.96.228:1701",
+    "wg:188.114.96.228:500",
+    "wg:162.159.193.218:2408",
     "wg:188.114.96.228:2408",
     "wg:188.114.96.1:2408",
-    "wg:188.114.97.169:2408",
-    "wg:188.114.97.249:2408",
-    "wg:188.114.98.171:2408",
-    "wg:188.114.98.188:2408",
-    "wg:188.114.99.50:2408",
     "wg:188.114.99.124:2408",
-    "wg:162.159.193.218:2408",
-    "162.159.198.27:443",
-    "162.159.198.99:443"
+    "wg:188.114.97.169:2408",
+    "wg:188.114.99.50:2408",
+    "wg:188.114.98.188:2408",
+    "wg:188.114.97.249:2408",
+    "wg:188.114.98.171:2408"
   ]
 }

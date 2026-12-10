@@ -1,4 +1,4 @@
-# WARP Panel
+# WARP Panel 3
 
 A small Windows control panel for the **official Cloudflare WARP client**, made for networks where WARP stopped connecting because of deep packet inspection (DPI) — tested in Pakistan, November 2026.
 
@@ -34,13 +34,24 @@ Filtering changes day to day: on 2026-11-02 the same line also connected through
 
 So the panel now tries **WireGuard on the Karachi addresses first** and keeps MASQUE as the fallback.
 
+**Update 2026-12-10 (same line, WARP+ account, WARP Panel 3.0 test):** all 13 WireGuard Karachi routes in [`endpoints.json`](endpoints.json) connect and keep **90-100% of the line's own speed**. MASQUE to `162.159.198.x` no longer connects at all, so it left the default list.
+
+| Path (2026-12-10, 23:46 PKT) | Lands in | Ping | Down / up |
+|---|---|---|---|
+| Your line **without WARP** | - | 20 ms | 29-34 / 29-31 Mbps |
+| **WireGuard to `188.114.96.0/22` and `162.159.193.218`** (13 routes) | **Karachi** | **25-28 ms** | **29-32 / 17-32 Mbps** |
+| MASQUE over HTTP/2 to `162.159.198.27` / `.99` | - | fails | - |
+| WireGuard port 500 / 4500 on `188.114.97-99.x` | - | fails | - |
+
+Since about 8 Dec the ISP also drops some plain WireGuard handshakes, so a connect can take one extra try. The panel retries once per server before it calls a server failed.
+
 ## The fix (works without this app)
 
-Run in PowerShell or Command Prompt. Best on 2026-11-20 - WireGuard through Cloudflare Karachi:
+Run in PowerShell or Command Prompt. Best on 2026-12-10 - WireGuard through Cloudflare Karachi:
 
 ```
 warp-cli tunnel protocol set WireGuard
-warp-cli tunnel endpoint set 188.114.96.1:2408
+warp-cli tunnel endpoint set 188.114.96.228:2371
 warp-cli mode warp
 warp-cli connect
 ```
@@ -67,15 +78,17 @@ Side note: websites still see your real country (`loc=PK`), whether the traffic 
 
 | Page | What you can do |
 |---|---|
-| Home | Connect or disconnect, see your route and traffic, run a download test, switch to the next server, copy details or pause for gaming. Tunnel latency and loss on Home are client estimates. |
-| Servers | Compare measured ping, loss, download and upload. Select a row, then click **Use selected server** to switch. **Test all servers** checks each configured route and connects to a verified winner. |
-| Settings | Set auto-fix, daily testing, startup, content filtering, protocol and mode. Open Diagnostics to run `warp-cli` and copy the log. |
+| Home | Connect or disconnect, see your route and traffic, switch to the next server, copy details or pause for gaming. **Test speed** measures download, upload and ping **with WARP and without WARP** (WARP is off for about 20 s), so you see what WARP costs you. Tunnel latency and loss on Home are client estimates. |
+| Servers | Compare measured ping, loss, download and upload, and **vs direct** (download through WARP as a share of your line without WARP). Select a row, then click **Use selected server** to switch. **Test all servers** first measures your line without WARP, then each route, and connects to a verified winner. |
+| Settings | Set auto-fix, the nightly server test (2-6 AM only), start with Windows, content filtering, protocol and mode. If another panel copy owns start-up or Auto-fix, Settings says which folder and offers **Use this copy**. Open Diagnostics to run `warp-cli` and copy the log. |
 
 See the [server table](docs/screenshot-servers.png) and [settings page](docs/screenshot-settings.png). The screenshots use sample measurements.
 
+**How speed is measured (v3):** 4 parallel downloads from `speed.cloudflare.com` for 6 seconds, then 4 parallel uploads for 6 seconds, timed from the first byte - the same idea as speed.cloudflare.com. Earlier versions downloaded one 5 MB file; on 2026-12-10 that read **13-15% lower** on the same connection (25.6 vs 29.2 Mbps, 23.4 vs 27.4 Mbps). One full test uses roughly 40 MB per server.
+
 **Stop** is available in the shared progress bar and in the tray while a job runs. Stopping a route change or a server sweep restores the previous settings and leaves WARP paused. The server table keeps any rows measured before cancellation.
 
-The first start reads the client and shows setup guidance. Connect explicitly from Home. Auto-connect and daily testing are optional. After a v4 upgrade, wait at least 24 hours before automatic testing. A fresh profile needs a completed manual test first. Full tests interrupt traffic and can take several minutes.
+The first start reads the client and shows setup guidance. Connect explicitly from Home. Auto-connect and the nightly test are optional. The nightly test runs only between 2 and 6 AM, at least 18 hours after the last full test, and only while WARP is connected. A fresh profile needs a completed manual test first. Full tests interrupt traffic and take about 5-8 minutes.
 
 The tray menu shows the connection state and route. It can open Servers, connect or disconnect, pause or resume for gaming, start a repair, and quit. Closing the window hides it in the tray.
 
@@ -84,6 +97,9 @@ The tray menu shows the connection state and route. It can open Servers, connect
 1. Install Cloudflare WARP from <https://1.1.1.1/> and open it once (it registers your device).
 2. Download this repo (Code → Download ZIP) and unzip it anywhere.
 3. Double-click **`Start-WarpPanel.cmd`**.
+4. Optional, in Settings: tick **Start with Windows** (opens in the tray at sign-in) and **Auto-fix** (checks WARP every minute and switches server if it fails).
+
+**Upgrading from an older copy:** unzip v3 into the same folder, or open v3 from its new folder and click **Use this copy** in Settings, so Windows starts and repairs WARP with v3, not the old copy.
 
 Needs Windows 10/11. Uses only Windows PowerShell 5.1 and WPF, which come with Windows — nothing else to install. No admin rights needed.
 
@@ -97,9 +113,10 @@ If Windows blocks the files after download: right-click the ZIP → Properties �
 | `start-minimized.vbs` | Used by "Start with Windows" (opens in the tray) |
 | `WarpPanel.ps1`, `lib/WarpPanel.xaml` | WPF event handling and layout |
 | `lib/WarpPanel.psm1` | All `warp-cli` logic (status, fix, endpoint test) |
-| `watchdog.ps1`, `watchdog-hidden.vbs` | Auto-failover check, run by the scheduled task `WarpPanel-Watchdog` |
-| `tests/` | `Test-WarpPanel.ps1` uses offline fixtures by default. `Test-WarpPanelGui.ps1 -Live` changes the installed client and requires separate approval and a local Windows desktop. |
-| `endpoints.json` | Server list: `wg:ip:port` = WireGuard, `ip:port` = MASQUE over HTTP/2. Put your own copy in `%LOCALAPPDATA%\WarpPanel\endpoints.json` to override |
+| `watchdog.ps1`, `watchdog-hidden.vbs` | Auto-fix check, run every minute by the scheduled task `WarpPanel-Watchdog` |
+| `tests/` | Offline: `Test-V2Core.ps1`, `Test-V2Interface.ps1` (real WPF handlers on a fake client, run with `-STA`), `Test-HistoryConcurrency.ps1`, `Test-FirstStart.ps1`. `Test-WarpPanelGui.ps1 -Live` changes the installed client and needs a local Windows desktop. |
+| `endpoints.json` | Server list: `wg:ip:port` = WireGuard, `ip:port` = MASQUE over HTTP/2, `h3:ip:port` = MASQUE over HTTP/3. Put your own copy in `%LOCALAPPDATA%\WarpPanel\endpoints.json` to override |
+| `phone/` | Android guide: WARP over WireGuard to the same Karachi servers with the WG Tunnel app |
 
 Logs and test reports: `%LOCALAPPDATA%\WarpPanel\`.
 
@@ -107,9 +124,10 @@ Logs and test reports: `%LOCALAPPDATA%\WarpPanel\`.
 
 - Results come from one ISP in Lahore. Other ISPs may block other things — use **Fix my connection**.
 - Filtering and routing change over time. A server that works today may be blocked or slow next week; the server test and Next server help with that.
-- Speeds on a 30 Mbps line: WireGuard via Karachi 18–28 Mbps (2026-11-20). MASQUE over HTTP/2 via Singapore gave 20–22 Mbps on 2026-11-01, but 0.1–0.2 Mbps on 2026-11-20 when the ISP route to `162.159.x.x` was bad.
+- Speeds on a ~30 Mbps line: WireGuard via Karachi 29-32 Mbps down on 2026-12-10 (90-100% of the line without WARP). MASQUE over HTTP/2 via Singapore gave 20-22 Mbps on 2026-11-01, 0.1-0.2 Mbps on 2026-11-20, and does not connect since 2026-12-08.
+- The official client cannot send AmneziaWG junk packets, so on lines that drop plain WireGuard handshakes a connect may need a retry. The phone guide uses junk packets for that reason.
 - Pages that are not hosted on Cloudflare can still take 1–3 s to start loading through WARP, even when the download speed is high (seen on 2026-11-20).
-- Android: the 1.1.1.1 app has no endpoint or HTTP/2 setting, so this fix cannot be applied there. A router-level setup is the way to cover phones (planned).
+- Android: the 1.1.1.1 app has no endpoint or HTTP/2 setting, so this fix cannot be applied there. Use the phone guide instead: [phone/README.md](phone/README.md) runs WARP over WireGuard (with junk packets) to the same Karachi servers with the WG Tunnel app.
 
 ## Disclaimer
 
