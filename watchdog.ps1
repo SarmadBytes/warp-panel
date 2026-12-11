@@ -1,16 +1,8 @@
 # watchdog.ps1 - one health check of WARP. A scheduled task runs it every minute
 # (WARP Panel -> Settings -> "Auto-fix" installs / removes the task).
 #
-# What it does on each run:
-#   - The panel is testing endpoints right now                -> nothing.
-#   - You paused WARP on purpose (Disconnect / Game mode)    -> nothing.
-#   - Connected and traffic really goes through WARP          -> nothing (healthy).
-#   - Disconnected for any other reason                      -> reconnects; if that fails, starts the failover loop.
-#   - Stuck "Connecting" / "Unable", or connected but no WARP traffic, 2 checks in a row
-#                                                             -> failover loop.
-# Failover loop: tries the ranked endpoints, starting after the current one.
-# After the last endpoint it wraps around to the best one. It stops at the first endpoint that
-# carries traffic. If all fail, the next run starts again from the best endpoint.
+# Holds watchdog.run while reading and writing the round shared with the panel.
+# A failed round can span several checks. Only completed rounds increase back-off.
 # Log: %LOCALAPPDATA%\WarpPanel\watchdog.log
 
 param([ValidateRange(1,60)][int]$FailLimit = 2)
@@ -26,60 +18,85 @@ try {
 try {
 $log = Join-Path $dir 'watchdog.log'
 $stateFile = Join-Path $dir 'watchdog.json'
-$state = @{ fails = 0; allFailed = $false }
-if (Test-Path $stateFile) { try { $j = Get-Content $stateFile -Raw | ConvertFrom-Json; $state.fails = [int]$j.fails; $state.allFailed = [bool]$j.allFailed } catch { } }
-function Save-State { Write-WarpJson -Path $stateFile -Value $state }
-
-if ((Test-Path $log) -and (Get-Item $log).Length -gt 200KB) { $tail = @(Get-Content $log -Tail 500); Set-Content -LiteralPath $log -Value $tail }
-
-function Start-Failover([string]$Why) {
-    Write-PanelLog -File $log -Message "Failover: $Why"
-    $list = @(Get-WarpSortedEndpoints -RepoRoot $PSScriptRoot | ForEach-Object { $_.Endpoint })
-    # After a full failed round, start again from the best endpoint instead of after the current one.
-    $after = if ($state.allFailed) { $null } else { Get-WarpCurrentServer }
-    $ok = Connect-WarpFailover -Endpoints $list -After $after -LogFile $log -Watchdog
-    Add-WarpHistory $(if ($ok) { 'fix' } else { 'fail' })
-    $state.allFailed = -not $ok
-    $state.fails = 0
-    Save-State
-}
+Set-WarpRunDeadline ([datetime]::UtcNow.AddSeconds(180))
+$state = Get-WarpWatchdogState
+$now = Get-Date
+$woke = $state.lastRun -and ($now - [datetime]$state.lastRun).TotalMinutes -gt 5
+$state.lastRun = $now.ToString('o')
 
 try {
     if (Test-WarpTestLock) { Add-WarpHistory test; return }
-    if (Test-WarpPause) { Add-WarpHistory off; if ($state.fails) { $state.fails = 0; Save-State }; return }
-    if (-not (Test-WarpTunnelMode (Get-WarpConfig).Mode)) {
-        if ($state.fails -or $state.allFailed) { $state.fails = 0; $state.allFailed = $false; Save-State }
+    if (Test-WarpPause) { Add-WarpHistory off; Reset-WarpBackoff $state; return }
+    if ((Test-Path $log) -and (Get-Item $log).Length -gt 200KB) {
+        $tail = @(Get-Content $log -Tail 500)
+        Set-Content -LiteralPath $log -Value $tail
+    }
+    $network = Get-WarpNetworkSignature
+    if ($network -ne $state.network) {
+        Reset-WarpBackoff $state
+        $state.network = $network
+    }
+    if (-not $network) {
+        if (-not $state.offline) { Write-PanelLog -File $log -Message 'No network. Waiting.' }
+        $state.offline = $true
+        Add-WarpHistory offline
         return
     }
-
+    $state.offline = $false
+    $config = Get-WarpConfig
+    if (-not (Test-WarpTunnelMode $config.Mode)) { Reset-WarpBackoff $state; return }
+    if ($woke) { Write-PanelLog -File $log -Message 'Woke up, waiting one check.' }
     $s = Get-WarpStatus
-    if ($s.State -eq 'Disconnected') {
-        Write-PanelLog -File $log -Message "WARP was disconnected ($($s.Reason)). Reconnecting."
-        Invoke-WarpCliChecked -Arguments @('connect') -Watchdog | Out-Null
-        $w = Wait-WarpConnected -TimeoutSec 40 -Watchdog
-        if ($w.Ok) { Add-WarpHistory fix; Write-PanelLog -File $log -Message "Reconnected (colo=$($w.Trace.Colo) loc=$($w.Trace.Loc))"; $state.fails = 0; $state.allFailed = $false; Save-State; return }
-        Start-Failover "reconnect failed: $($w.Reason)"
-        return
-    }
-
     if ($s.State -eq 'Connected') {
         $tr = Get-WarpTrace -TimeoutSec 8
         if (-not $tr.Ok) { Start-Sleep 3; $tr = Get-WarpTrace -TimeoutSec 8 }
         if ($tr.Ok) {
             Add-WarpHistory ok
-            if ($state.fails -or $state.allFailed) { Write-PanelLog -File $log -Message "Healthy again: warp=$($tr.Warp) colo=$($tr.Colo)"; $state.fails = 0; $state.allFailed = $false; Save-State }
+            Reset-WarpBackoff $state
+            $current = ConvertTo-WarpServerId $config.Protocol $config.Endpoint $config.MasqueHttp
+            Update-WarpRouteHealth $current $true -HealthyCheck
             return
         }
-        $why = 'connected but no WARP traffic'
     }
-    else { $why = "$($s.State) $($s.Reason)".Trim() }
-
-    $state.fails++
-    Write-PanelLog -File $log -Message ('Problem {0}/{1}: {2}' -f $state.fails, $FailLimit, $why)
-    if ($state.fails -lt $FailLimit) { Add-WarpHistory problem; Save-State; return }
-    Start-Failover $why
-}
-catch {
+    if (($state.nextTry -and $now -lt [datetime]$state.nextTry) -or ($woke -and $s.State -ne 'Disconnected')) {
+        Add-WarpHistory problem
+        return
+    }
+    if ($s.State -eq 'Disconnected' -and ($woke -or (-not $state.order.Count -and -not $state.round))) {
+        Write-PanelLog -File $log -Message 'WARP was disconnected. Reconnecting.'
+        $w = $null
+        try {
+            Invoke-WarpCliChecked -Arguments @('connect') -Watchdog | Out-Null
+            $w = Wait-WarpConnected -TimeoutSec 20 -Watchdog
+        } catch {
+            if ((Test-WarpPause) -or (Test-WarpTestLock)) { return }
+            Write-PanelLog -File $log -Message $_.Exception.Message
+        }
+        $current = ConvertTo-WarpServerId $config.Protocol $config.Endpoint $config.MasqueHttp
+        if (-not $woke -or $w.Ok) { Save-WarpAttempt $current $w -LogFile $log }
+        if ($w.Ok) {
+            Add-WarpHistory fix
+            Write-PanelLog -File $log -Message 'Reconnected.'
+            Reset-WarpBackoff $state
+            return
+        }
+        if ($woke) { Add-WarpHistory problem; return }
+    } elseif (-not $state.order.Count -and -not $state.round) {
+        $state.fails++
+        Write-PanelLog -File $log -Message "Problem $($state.fails)/$FailLimit. No verified WARP traffic."
+        if ($state.fails -lt $FailLimit) { Add-WarpHistory problem; return }
+    }
+    $state.nextTry = ''
+    $list = @(Get-WarpSortedEndpoints -RepoRoot $PSScriptRoot | ForEach-Object { $_.Endpoint })
+    $result = Invoke-WarpRound $state $list $log
+    if ($result -eq 'partial') { Add-WarpHistory problem }
+    else {
+        Add-WarpHistory $result
+        if ($result -eq 'fail') { Write-PanelLog -File $log -Message "All routes failed. Next try $($state.nextTry)." }
+    }
+} catch {
     Write-PanelLog -File $log -Message ('Error: ' + $_.Exception.Message)
+} finally {
+    Write-WarpJson -Path $stateFile -Value $state
 }
 } finally { $lease.Dispose() }

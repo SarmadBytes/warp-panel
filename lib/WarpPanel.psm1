@@ -43,13 +43,49 @@ function Get-WarpCliPath {
     throw 'warp-cli.exe not found. Install Cloudflare WARP from https://1.1.1.1/ first.'
 }
 
+function ConvertTo-WarpArgument([string]$Value) {
+    if ($Value -match '^[a-zA-Z0-9_:./+-]+$') { return $Value }
+    # Windows doubles backslashes before an embedded quote or the closing quote.
+    '"' + (($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+}
+
 function Invoke-WarpCli {
     # Runs warp-cli with the given arguments and returns command, output and exit code.
-    param([Parameter(Mandatory)][string[]]$Arguments, $Queue)
+    param([Parameter(Mandatory)][string[]]$Arguments, $Queue, [ValidateRange(1,3600)][int]$TimeoutSec = 20)
+    $remaining = Get-WarpRemainingSeconds
+    if ($remaining -lt 1) { throw 'Time limit reached.' }
+    $TimeoutSec = [math]::Min($TimeoutSec,[int]$remaining)
     $cli = Get-WarpCliPath
-    $ErrorActionPreference = 'Continue' # Windows PowerShell represents native stderr as ErrorRecords.
-    $text = (& $cli @Arguments 2>&1 | Out-String).Trim()
-    $code = $LASTEXITCODE
+    $p = [Diagnostics.Process]::new()
+    $info = $p.StartInfo
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $info.FileName = $cli
+    $info.Arguments = ($Arguments | ForEach-Object { ConvertTo-WarpArgument $_ }) -join ' '
+    if ($cli -match '\.(cmd|bat)$') {
+        # Batch files are offline fixtures only. Never expand shell syntax in diagnostics.
+        if ($Arguments -match '["%!\r\n]' -or $cli -match '[%!"]') { throw 'Unsupported batch argument.' }
+        $info.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $info.Arguments = '/d /c ""' + $cli + '" ' + $info.Arguments + '"'
+    }
+    try {
+        [void]$p.Start()
+        $stdout = $p.StandardOutput.ReadToEndAsync()
+        $stderr = $p.StandardError.ReadToEndAsync()
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $limit = $TimeoutSec * 1000
+        $exited = $p.WaitForExit($limit)
+        # A batch child may still hold both pipe handles after cmd exits.
+        if ($exited -and [Threading.Tasks.Task]::WaitAll(@($stdout,$stderr), [int][math]::Max(0L, $limit - $timer.ElapsedMilliseconds))) {
+            $code = $p.ExitCode
+            $text = ($stdout.Result + [Environment]::NewLine + $stderr.Result).Trim()
+        } else {
+            if (-not $exited) { try { $p.Kill() } catch [InvalidOperationException] {} }
+            $code = 124
+            $text = "warp-cli did not answer within $TimeoutSec s."
+        }
+    } finally { $p.Dispose() }
     if ($null -ne $Queue) {
         Write-PanelLog -Queue $Queue -Message ('> warp-cli ' + ($Arguments -join ' '))
         foreach ($l in ($text -split "`r?`n")) { if ($l.Trim()) { Write-PanelLog -Queue $Queue -Message ('  ' + $l.TrimEnd()) } }
@@ -118,26 +154,44 @@ function Test-WarpTunnelMode {
 }
 
 function Restore-WarpConfig {
-    # Stop restores settings and leaves the tunnel off. Failed actions can also restore its connection.
+    # Treat each setting independently. Even a partial restore may carry traffic.
     param([Parameter(Mandatory)]$Config, $Queue, [switch]$Reconnect, [switch]$RestoreMode)
-    $mode = if ($RestoreMode) { Get-WarpModeOption $Config.Mode }
+    $failures = @()
+    $mode = if ($RestoreMode) {
+        try { Get-WarpModeOption $Config.Mode } catch { $failures += $_.Exception.Message }
+    }
     $http = Get-WarpHttpOption $Config.MasqueHttp
-    if (-not $Config.HttpDefault -and -not $http) { throw "Cannot restore unrecognized MASQUE option '$($Config.MasqueHttp)'." }
+    if (-not $Config.HttpDefault -and -not $http) { $failures += 'Unknown MASQUE option.' }
     $commands = @(
         ,@('disconnect')
         if ($Config.ProtocolDefault) { ,@('tunnel','protocol','reset') } else { ,@('tunnel','protocol','set',$Config.Protocol) }
-        if ($Config.HttpDefault) { ,@('tunnel','masque-options','reset') } else { ,@('tunnel','masque-options','set',$http) }
+        if ($Config.HttpDefault) { ,@('tunnel','masque-options','reset') } elseif ($http) { ,@('tunnel','masque-options','set',$http) }
         if ($Config.Endpoint) { ,@('tunnel','endpoint','set',$Config.Endpoint) } else { ,@('tunnel','endpoint','reset') }
-        if ($RestoreMode) { ,@('mode',$mode) }
+        if ($mode) { ,@('mode',$mode) }
         if ($Reconnect) { ,@('connect') }
     )
-    $failures = @()
     foreach ($a in $commands) {
-        if ($a[0] -eq 'connect' -and $failures.Count) { break }
         try { Invoke-WarpCliChecked -Arguments $a -Queue $Queue | Out-Null }
         catch { $failures += $_.Exception.Message }
     }
-    if ($failures.Count) { throw ($failures -join '; ') }
+    foreach ($failure in $failures) { Write-PanelLog -Queue $Queue -Message "Restore: $failure" }
+    $endpoint = ConvertTo-WarpServerId $Config.Protocol $Config.Endpoint $Config.MasqueHttp
+    if ($Reconnect) {
+        try { $check = Wait-WarpConnected -TimeoutSec 30 }
+        catch { $check = @{ Ok=$false; Reason=$_.Exception.Message } }
+        if ($check.Ok) {
+            if ($failures.Count) { try { $endpoint = Get-WarpCurrentServer } catch { $endpoint = '' } }
+        } else {
+            $failures += $check.Reason
+            $endpoint = $null
+            if (-not (Test-WarpPause) -and (Test-WarpTunnelMode $Config.Mode)) {
+                $routes = @(Get-WarpSortedEndpoints -RepoRoot (Split-Path $PSScriptRoot) | Select-Object -First 3 -ExpandProperty Endpoint)
+                if ($routes.Count) { $endpoint = Connect-WarpFailover -Endpoints $routes -Queue $Queue -TimeoutSec 20 -NoRetry }
+            }
+            if (-not $endpoint) { throw ('Could not verify restored traffic. ' + ($failures -join '; ')) }
+        }
+    } elseif ($failures.Count) { throw ($failures -join '; ') }
+    [pscustomobject]@{ Ok=$true; Endpoint=$endpoint; Reason=($failures -join '; ') }
 }
 
 function Split-WarpServer {
@@ -211,6 +265,9 @@ function Invoke-WarpCurl {
 
 function Get-WarpTrace {
     param([ValidateRange(1,300)][int]$TimeoutSec = 8)
+    $remaining = Get-WarpRemainingSeconds
+    if ($remaining -lt 1) { throw 'Time limit reached.' }
+    $TimeoutSec = [math]::Min($TimeoutSec,[int]$remaining)
     $t = Invoke-WarpCurl @('--max-time', $TimeoutSec, 'https://www.cloudflare.com/cdn-cgi/trace')
     $o = [ordered]@{ Warp = ''; Colo = ''; Loc = ''; Ip = ''; Ok = $false }
     foreach ($key in @('Warp', 'Colo', 'Loc', 'Ip')) {
@@ -333,12 +390,22 @@ function Test-WarpObservedRoute {
 
 function Wait-WarpConnected {
     param([ValidateRange(1,600)][int]$TimeoutSec = 60, $Queue, $Server, [switch]$Watchdog)
+    # Nested status, peer and settings calls share the same wait, even if the daemon stalls.
+    $previousDeadline = $script:WaitDeadline
+    $script:WaitDeadline = [datetime]::UtcNow.AddSeconds($TimeoutSec)
+    try { Wait-WarpTraffic -TimeoutSec $TimeoutSec -Server $Server -Watchdog:$Watchdog }
+    finally { $script:WaitDeadline = $previousDeadline }
+}
+
+function Wait-WarpTraffic {
+    param([int]$TimeoutSec, $Server, [switch]$Watchdog)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $reason = ''
     while ($clock.Elapsed.TotalSeconds -lt $TimeoutSec) {
         if ($Watchdog -and ((Test-WarpPause) -or (Test-WarpTestLock))) { throw 'User action interrupted auto-fix.' }
         $s = Get-WarpStatus
         $reason = ($s.State + ' ' + $s.Reason).Trim()
+        if ($clock.Elapsed.TotalSeconds -ge $TimeoutSec) { break }
         if ($s.State -eq 'Connected') {
             $secondsLeft = [math]::Max(1, [math]::Min(5, [math]::Ceiling($TimeoutSec - $clock.Elapsed.TotalSeconds)))
             $tr = Get-WarpTrace -TimeoutSec $secondsLeft
@@ -349,7 +416,8 @@ function Wait-WarpConnected {
                 $reason = 'Connected through a different peer or transport.'
             } else { $reason = 'Connected but no WARP trace.' }
         }
-        Start-Sleep -Milliseconds 500
+        $left = $TimeoutSec * 1000 - $clock.ElapsedMilliseconds
+        if ($left -gt 0) { Start-Sleep -Milliseconds ([math]::Min(500L,$left)) }
     }
     [pscustomobject]@{ Ok = $false; Seconds = [math]::Round($clock.Elapsed.TotalSeconds,1); Trace = $null; Reason = $reason }
 }
@@ -483,22 +551,68 @@ function Test-WarpDailyDue {
     try { return ($Now - [datetime]$at).TotalHours -ge $MinHours } catch { return $false }
 }
 
+function Get-WarpRouteHealth {
+    param([string]$Endpoint)
+    $path = Join-Path (Get-WarpPanelDataDir) 'route_health.json'
+    $map = @{}
+    if ([IO.File]::Exists($path)) {
+        $json = Invoke-WarpFileRetry { [IO.File]::ReadAllText($path) }
+        $data = $json | ConvertFrom-Json -ErrorAction Stop
+        foreach ($p in $data.PSObject.Properties) { $map[$p.Name] = $p.Value }
+    }
+    if ($Endpoint) { return $map[$Endpoint] }
+    $map
+}
+
+function Update-WarpRouteHealth {
+    param([string]$Endpoint, [bool]$Ok, $ConnectSec, [datetime]$Now = (Get-Date), [switch]$HealthyCheck)
+    if (-not $Endpoint) { return }
+    $path = Join-Path (Get-WarpPanelDataDir) 'route_health.json'
+    $lease = Open-WarpFileLease "$path.lock"
+    try {
+        $map = Get-WarpRouteHealth
+        if (-not $map[$Endpoint]) {
+            $map[$Endpoint] = [pscustomobject]@{ lastOk=$null; lastFail=$null; okCount=0; failCount=0; lastConnectSec=$null }
+        }
+        $row = $map[$Endpoint]
+        if ($HealthyCheck -and $row.lastOk -and ($Now - [datetime]$row.lastOk).TotalMinutes -lt 10) { return }
+        if ($Ok) { $row.lastOk = $Now.ToString('o'); $row.okCount++ }
+        else { $row.lastFail = $Now.ToString('o'); $row.failCount++ }
+        if ($null -ne $ConnectSec) { $row.lastConnectSec = $ConnectSec }
+        Invoke-WarpFileRetry { Write-WarpJson $path $map }
+    } finally { $lease.Dispose() }
+}
+
+function Save-WarpAttempt {
+    # A storage failure must not undo a good connection.
+    param([string]$Endpoint, $Result, $Queue, [string]$LogFile)
+    try { Update-WarpRouteHealth $Endpoint ([bool]$Result.Ok) $Result.Seconds }
+    catch { Write-PanelLog -Queue $Queue -File $LogFile -Message ('Route history unavailable: ' + $_.Exception.Message) }
+}
+
 function Get-WarpSortedEndpoints {
-    # Server list ordered best -> worst: working ones by download speed (then ping), then untested, then failed.
     [CmdletBinding()]
     param([string]$RepoRoot)
     $list = @(Get-WarpEndpointList -RepoRoot $RepoRoot)
     $res = Get-WarpEndpointResults
+    $now = Get-Date
+    try { $health = Get-WarpRouteHealth } catch { $health = @{} }
     $idx = 0
     $rows = foreach ($e in $list) {
         $idx++
         $r = $null
         if ($res) { $r = @($res.results | Where-Object { $_.Endpoint -eq $e }) | Select-Object -First 1 }
         $ok = [bool]($r -and $r.Ok)
+        $h = $health[$e]
+        $lastOk = if ($h.lastOk) { [datetime]$h.lastOk } elseif ($ok -and $r.Tested) { [datetime]$r.Tested }
+        $lastFail = if ($h.lastFail) { [datetime]$h.lastFail } elseif ($r -and -not $ok -and $r.Tested) { [datetime]$r.Tested }
+        $cooling = $lastFail -and $lastFail -gt $lastOk -and $lastFail -gt $now.AddHours(-1)
+        $recent = $lastOk -and $lastOk -gt $now.AddDays(-1) -and $lastOk -ge $lastFail
         [pscustomobject]@{
             Endpoint = $e; Ok = $ok; Tested = [bool]$r; Index = $idx
             Protocol = (Split-WarpServer $e).Protocol
-            Rank     = $(if ($ok) { 0 } elseif ($r) { 2 } else { 1 })
+            LastOk   = $lastOk
+            Rank     = $(if ($cooling) { 2 } elseif ($recent) { 0 } else { 1 })
             # Ping: the 10-ping average through the tunnel if measured (new tests), else the tunnel's own estimate.
             PingMs   = $(if ($ok -and $null -ne $r.PingMs) { [int]$r.PingMs } else { $null })
             WebMs    = $(if ($ok -and $r.LatencyMs) { [int]$r.LatencyMs } else { $null })
@@ -508,8 +622,12 @@ function Get-WarpSortedEndpoints {
             Colo     = $(if ($r) { [string]$r.Colo } else { '' })
         }
     }
-    # Working servers first; inside them, servers that drop more than 5% of pings go last.
-    Sort-WarpMeasurements $rows
+    # Recent routes first. Inside them, routes that worked in the last 2 h lead, then the full-test speed decides;
+    # sorting only by success time would rank routes in test order after a full test.
+    $rows | Sort-Object Rank, @{e={ if ($_.Rank -eq 0 -and $_.LastOk -gt $now.AddHours(-2)) { 0 } else { 1 } }},
+        @{e={ if ($null -ne $_.Mbps) { -$_.Mbps } else { 1 } }},
+        @{e={ if ($null -ne $_.PingMs) { $_.PingMs } else { [int]::MaxValue } }},
+        @{e={ if ($_.LastOk) { -$_.LastOk.Ticks } else { 0 } }}, Index
 }
 
 function Sort-WarpMeasurements {
@@ -560,10 +678,97 @@ function Set-WarpPause {
 
 function Test-WarpPause { Test-Path (Join-Path (Get-WarpPanelDataDir) 'paused.flag') }
 
+function Get-WarpNetworkSignature {
+    param($Adapters = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
+    $pairs = foreach ($a in $Adapters) {
+        if ($a.OperationalStatus -ne 'Up' -or $a.NetworkInterfaceType -in 'Loopback','Tunnel' -or
+            $a.Description -match 'Cloudflare|WARP|VPN|Virtual|Hyper-V|VMware|vEthernet|Loopback') { continue }
+        try {
+            $gateways = if ($a.PSObject.Properties['Gateways']) { $a.Gateways } else { $a.GetIPProperties().GatewayAddresses | ForEach-Object { $_.Address } }
+            foreach ($g in $gateways) {
+                $ip = [ipaddress]$g
+                if ($ip.AddressFamily -eq 'InterNetwork' -and $ip.ToString() -ne '0.0.0.0') { "$($a.Id)/$ip" }
+            }
+        } catch { continue }
+    }
+    if (-not $pairs) { return '' }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes((($pairs | Sort-Object) -join ','))),0,8).Replace('-','') }
+    finally { $hash.Dispose() }
+}
+
+function Get-WarpFailoverOrder {
+    param([string[]]$Endpoints)
+    $seen = @{}
+    $rest = @()
+    foreach ($e in $Endpoints) {
+        $ip = (Split-WarpServer $e).Address
+        if ($seen[$ip]) { $rest += $e } else { $seen[$ip] = $true; $e }
+    }
+    $rest
+}
+
+function Get-WarpBackoffMinutes([int]$Round) {
+    @(1,2,5,10)[[math]::Min(3,[math]::Max(0,$Round-1))]
+}
+
+function Get-WarpWatchdogState {
+    $path = Join-Path (Get-WarpPanelDataDir) 'watchdog.json'
+    $state = @{ fails=0; round=0; nextTry=''; nextAfter=''; order=@(); network=''; lastRun=''; offline=$false }
+    if (Test-Path $path) {
+        try {
+            $saved = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+            foreach ($key in @($state.Keys)) { if ($saved.PSObject.Properties[$key]) { $state[$key] = $saved.$key } }
+        } catch {}
+    }
+    $state
+}
+
+function Reset-WarpBackoff($State) {
+    $State.round = 0
+    $State.nextTry = ''
+    $State.nextAfter = ''
+    $State.order = @()
+    $State.fails = 0
+}
+
+# Only the watchdog process sets a run deadline. Bound nested CLI calls as well as route waits.
+function Set-WarpRunDeadline([datetime]$Deadline) { $script:RunDeadline = $Deadline }
+
+function Get-WarpRemainingSeconds {
+    $seconds = 3600.0
+    if ($script:RunDeadline) { $seconds = [math]::Floor(($script:RunDeadline - [datetime]::UtcNow).TotalSeconds) }
+    if ($script:WaitDeadline) {
+        $seconds = [math]::Min($seconds, [math]::Ceiling(($script:WaitDeadline - [datetime]::UtcNow).TotalSeconds))
+    }
+    return $seconds
+}
+
+function Invoke-WarpRound {
+    param($State, [string[]]$Endpoints, [string]$LogFile, [scriptblock]$Remaining = { Get-WarpRemainingSeconds })
+    # Freeze the order across runs. A failed attempt can change the live rankings.
+    if (-not $State.order.Count) { $State.order = @(Get-WarpFailoverOrder $Endpoints) }
+    $start = [array]::IndexOf($State.order, $State.nextAfter) + 1
+    for ($i = $start; $i -lt $State.order.Count; $i++) {
+        $e = $State.order[$i]
+        if ($e -notin $Endpoints) { continue }
+        if ((& $Remaining) -lt 20) { return 'partial' }
+        $ok = Connect-WarpFailover -Endpoints @($e) -Watchdog -NoRetry -TimeoutSec 20 -LogFile $LogFile
+        if ($ok) { Reset-WarpBackoff $State; return 'fix' }
+        if ((& $Remaining) -le 0) { return 'partial' }
+        $State.nextAfter = $e
+    }
+    $State.nextAfter = ''
+    $State.order = @()
+    $State.round++
+    $State.nextTry = (Get-Date).AddMinutes((Get-WarpBackoffMinutes $State.round)).ToString('o')
+    return 'fail'
+}
+
 function Connect-WarpFailover {
     # Tries the supplied order, starting after -After and wrapping around once.
     # Stops at the first endpoint that really carries traffic. Returns it, or $null if all failed.
-    param([Parameter(Mandatory)][string[]]$Endpoints, [string]$After, $Queue, [string]$LogFile, [int]$TimeoutSec = 40, [switch]$Watchdog)
+    param([Parameter(Mandatory)][string[]]$Endpoints, [string]$After, $Queue, [string]$LogFile, [int]$TimeoutSec = 40, [switch]$Watchdog, [switch]$NoRetry)
     $n = $Endpoints.Count
     if (-not $n) { return $null }
     $start = 0
@@ -571,18 +776,20 @@ function Connect-WarpFailover {
     for ($k = 0; $k -lt $n; $k++) {
         $e = $Endpoints[($start + $k) % $n]
         Write-PanelLog -Queue $Queue -File $LogFile -Message ('Trying {0} ({1}/{2})' -f $e, ($k + 1), $n)
-        try { $w = Set-WarpPakistanFix -Endpoint $e -Queue $Queue -TimeoutSec $TimeoutSec -Watchdog:$Watchdog }
+        try { $w = Set-WarpPakistanFix -Endpoint $e -Queue $Queue -TimeoutSec $TimeoutSec -Watchdog:$Watchdog -NoRetry:$NoRetry }
         catch {
             if ($Watchdog -and ((Test-WarpPause) -or (Test-WarpTestLock))) { throw }
+            if ((Get-WarpRemainingSeconds) -gt 0) { Save-WarpAttempt $e $null $Queue $LogFile }
             Write-PanelLog -Queue $Queue -File $LogFile -Message $_.Exception.Message
             continue
         }
+        Save-WarpAttempt $e $w $Queue $LogFile
         if ($w.Ok) {
             Write-PanelLog -Queue $Queue -File $LogFile -Message ('Connected on {0} (colo={1} loc={2})' -f $e, $w.Trace.Colo, $w.Trace.Loc)
             return $e
         }
     }
-    Write-PanelLog -Queue $Queue -File $LogFile -Message 'All endpoints failed this round. The next check starts again from the best one.'
+    if (-not $Watchdog) { Write-PanelLog -Queue $Queue -File $LogFile -Message 'All endpoints failed.' }
     return $null
 }
 
@@ -672,6 +879,13 @@ function Test-WarpReach {
     }
 }
 
+function Limit-WarpTestReports {
+    $dir = Get-WarpPanelDataDir
+    Get-ChildItem -LiteralPath $dir -Filter 'endpoint_test_*.csv' -File |
+        Sort-Object LastWriteTimeUtc, Name -Descending | Select-Object -Skip 20 |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
+}
+
 function Find-WarpBestEndpoint {
     param([Parameter(Mandatory)][string[]]$Endpoints, $Queue, [switch]$SkipDirect)
     $all = @($Endpoints | ForEach-Object { (Split-WarpServer $_).Id } | Select-Object -Unique)
@@ -696,14 +910,17 @@ function Find-WarpBestEndpoint {
             $r = Test-WarpEndpoint -Endpoint $e -Queue $Queue -TimeoutSec 20 -Prefix ('[{0}/{1}] ' -f $index, $all.Count)
             $r | Add-Member -NotePropertyName Index -NotePropertyValue $index -Force
             $results += $r
+            Save-WarpAttempt $e @{ Ok=$r.Ok; Seconds=$r.ConnectSec } $Queue
             Save-WarpEndpointResults -Results @($r) -Complete:($index -eq $all.Count)
         }
         $csv = Join-Path (Get-WarpPanelDataDir) ('endpoint_test_{0}.csv' -f (Get-Date -Format 'yyyy-MM-dd_HHmmss_fff'))
         $results | Export-Csv -LiteralPath $csv -NoTypeInformation
+        Limit-WarpTestReports
         foreach ($r in @(Sort-WarpMeasurements @($results | Where-Object Ok))) {
             Write-PanelLog -Queue $Queue -Message ('Trying measured server ' + $r.Endpoint)
             try { $connection = Set-WarpPakistanFix -Endpoint $r.Endpoint -Queue $Queue }
-            catch { Write-PanelLog -Queue $Queue -Message $_.Exception.Message; continue }
+            catch { Save-WarpAttempt $r.Endpoint $null $Queue; Write-PanelLog -Queue $Queue -Message $_.Exception.Message; continue }
+            Save-WarpAttempt $r.Endpoint $connection $Queue
             if ($connection.Ok) {
                 $winner = $r.Endpoint
                 Write-PanelLog -Queue $Queue -Message ('Best: ' + $winner + ' verified after reconnect.')
@@ -713,14 +930,14 @@ function Find-WarpBestEndpoint {
         Write-PanelLog -Queue $Queue -Message 'No candidate connected on final verification.'
     } finally {
         try {
-            if (-not $winner) { Restore-WarpConfig -Config $before -Queue $Queue -Reconnect:($wasConnected -and -not (Test-WarpPause)) }
+            if (-not $winner) { $null = Restore-WarpConfig -Config $before -Queue $Queue -Reconnect:($wasConnected -and -not (Test-WarpPause)) }
         } finally { if ($ownsLock) { Set-WarpTestLock -Clear } }
     }
 }
 
 function Add-WarpHistory {
     # One line per watchdog check: time + ok / off / problem / fix / fail / test. Feeds the 24-hour strip.
-    param([Parameter(Mandatory)][ValidateSet('ok', 'off', 'problem', 'fix', 'fail', 'test')][string]$State)
+    param([Parameter(Mandatory)][ValidateSet('ok', 'off', 'offline', 'problem', 'fix', 'fail', 'test')][string]$State)
     $f = Join-Path (Get-WarpPanelDataDir) 'history.csv'
     Invoke-WithHistoryLock $f {
         param($path)
@@ -771,6 +988,7 @@ function Get-WarpHistorySlots {
     $span = $Hours * 60 / $Slots
     $bins = @(for ($i = 0; $i -lt $Slots; $i++) { @{} })
     $n = @{ ok = 0; fix = 0; problem = 0; fail = 0 }
+    $checked = $fixed = $null
     $snapshot = Invoke-WithHistoryLock $f {
         param($path)
         if ([IO.File]::Exists($path)) { Invoke-WarpFileRetry { [IO.File]::ReadAllLines($path) } }
@@ -781,6 +999,8 @@ function Get-WarpHistorySlots {
             if ($p.Count -lt 2) { continue }
             $t = [datetime]::MinValue
             if (-not [datetime]::TryParseExact($p[0], 'yyyy-MM-ddTHH:mm', [System.Globalization.CultureInfo]::InvariantCulture, 0, [ref]$t)) { continue }
+            if ($p[1] -eq 'fix') { $fixed = $t }
+            if ($p[1] -in 'fix','ok','problem','fail','offline') { $checked = $t }
             if ($t -lt $start) { continue }
             $i = [int][math]::Floor(($t - $start).TotalMinutes / $span)
             if ($i -ge $Slots) { $i = $Slots - 1 }
@@ -789,10 +1009,10 @@ function Get-WarpHistorySlots {
         }
     }
     $out = foreach ($b in $bins) {
-        if ($b['fail']) { 'fail' } elseif ($b['fix'] -or $b['problem'] -or $b['test']) { 'warn' } elseif ($b['ok']) { 'ok' } elseif ($b['off']) { 'off' } else { 'none' }
+        if ($b['fail']) { 'fail' } elseif ($b['fix'] -or $b['problem'] -or $b['test']) { 'warn' } elseif ($b['ok']) { 'ok' } elseif ($b['off'] -or $b['offline']) { 'off' } else { 'none' }
     }
     $den = $n.ok + $n.fix + $n.problem + $n.fail
-    [pscustomobject]@{ Slots = @($out); Fixes = $n.fix; UpPct = $(if ($den) { [int][math]::Round(100 * ($n.ok + $n.fix) / $den) } else { $null }) }
+    [pscustomobject]@{ Slots = @($out); Checked = $checked; LastFix = $fixed; Fixes = $n.fix; UpPct = $(if ($den) { [int][math]::Round(100 * ($n.ok + $n.fix) / $den) } else { $null }) }
 }
 
 function Get-WarpFamilies {

@@ -1,6 +1,7 @@
 # Sourced into a private copy of the app module for the interface suite only.
 # Runspaces share process-local state. No CLI, socket or PowerShell provider writes.
 $script:model = [AppDomain]::CurrentDomain.GetData('WarpPanelUiFixture')
+function Get-WarpNetworkSignature { 'fixture' }
 function Get-WarpCliPath { 'warp-cli (test fixture)' }
 function Invoke-WarpCli {
     param([string[]]$Arguments, $Queue)

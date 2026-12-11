@@ -3,7 +3,7 @@
 # Tray     : coloured dot + menu; notifications when auto-fix switches server. Closing the window keeps it in the tray.
 # Servers  : the full test measures your line without WARP, then each configured route (4 parallel streams,
 #            6 s down + 6 s up, 10 pings), and reconnects to a verified winner.
-# First start leaves the connection as found. Fix my connection starts a test on request.
+# First start leaves the connection as found. Repair now tries recent routes without measuring speed.
 #
 # Usage   : double-click Start-WarpPanel.cmd   (or: powershell -STA -ExecutionPolicy Bypass -File WarpPanel.ps1 [-Minimized])
 # Prereq  : Windows 10/11, Windows PowerShell 5.1 and the official Cloudflare WARP client.
@@ -15,7 +15,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 $Root = $PSScriptRoot
 $ModulePath = Join-Path $Root 'lib\WarpPanel.psm1'
 Import-Module $ModulePath -Force
-$AppVersion = '3.0'
+$AppVersion = '3.1'
 $TaskName = 'WarpPanel-Watchdog'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
@@ -78,7 +78,7 @@ $MiOpen = $TrayMenu.Items.Add('Open WARP Panel')
 $MiServers = $TrayMenu.Items.Add('Servers')
 $MiToggle = $TrayMenu.Items.Add('Please wait'); $MiToggle.Enabled = $false
 $MiGame = $TrayMenu.Items.Add('Pause for gaming')
-$MiFix = $TrayMenu.Items.Add('Fix my connection')
+$MiFix = $TrayMenu.Items.Add('Repair now')
 [void]$TrayMenu.Items.Add('-')
 $MiQuit = $TrayMenu.Items.Add('Quit')
 $Tray.ContextMenuStrip = $TrayMenu
@@ -184,7 +184,7 @@ function Start-Background {
 function Start-Action {
     param([string]$Title, [scriptblock]$Work, [object[]]$ArgList = @(),
         [string]$HomeText = 'Working', [string]$HomeSub = 'Click Stop to cancel.',
-        [scriptblock]$Done = {}, [ValidateSet('Disconnect', 'None')][string]$StopMode = 'Disconnect',
+        [scriptblock]$Done = {}, [ValidateSet('Disconnect', 'Restore', 'None')][string]$StopMode = 'Disconnect',
         [switch]$Resume, [switch]$RestoreMode)
     if ($script:Busy) { Add-Log 'Busy - wait for the current action to finish, or click Stop.'; return }
     $script:Busy = $true
@@ -195,7 +195,13 @@ function Start-Action {
     $script:ActionState = [hashtable]::Synchronized(@{ Before = $null; WasConnected = $false; WasPaused = (Test-WarpPause); WasGaming = $Settings.gaming; Failed = $false; Cancelled = $false })
     Set-WarpTestLock
     Update-ActionControls
-    Set-Home $HomeText $HomeSub 'Amber' 'Sync' 'Stop'
+    $button = 'Stop'
+    if ($StopMode -eq 'Restore') {
+        $button = 'Cancel'
+        $HomeSub = 'Click Cancel to stop and reconnect.'
+    }
+    $ui.BtnStopTest.Content = $button
+    Set-Home $HomeText $HomeSub 'Amber' 'Sync' $button
     $ui.TestProgress.Value = 0
     $ui.TestProgress.IsIndeterminate = $true
     $ui.OverlayLine.Text = $Title
@@ -210,11 +216,11 @@ function Start-Action {
         try {
             $lease = Open-WarpFileLease (Join-Path (Get-WarpPanelDataDir) 'watchdog.run') -TimeoutMs 25000
             if ($state.Cancelled) { return }
-            if ($stopMode -eq 'Disconnect') {
+            if ($stopMode -ne 'None') {
                 $state.WasConnected = (Get-WarpStatus).State -eq 'Connected'
                 $state.Before = Get-WarpConfig
             }
-            if ($resume -and -not $state.Cancelled) { Set-WarpPause -Clear }
+            if ($resume -and $stopMode -ne 'Restore' -and -not $state.Cancelled) { Set-WarpPause -Clear }
             if (-not $state.Cancelled) { & ([scriptblock]::Create($source)) $queue @jobArgs }
         } catch {
             $state.Failed = $true
@@ -231,13 +237,14 @@ function Start-Action {
         }
         elseif ($state.Failed) { Show-ActionNotice "$($script:ActionTitle) failed. See Settings > Diagnostics." }
         if (($stopped -or $state.Failed) -and $state.Before) {
-            if ($stopped -or $state.WasPaused) { Set-WarpPause }
+            if (-not $stopped -and $state.WasPaused -and $script:StopMode -eq 'Disconnect') { Set-WarpPause }
+            $reconnect = $state.WasConnected -and -not $state.WasPaused -and (-not $stopped -or $script:StopMode -eq 'Restore')
             $ui.OverlayLine.Text = 'Restoring the previous WARP settings...'
-            [void](Start-Background -ArgList @($state.Before, $Queue, ($state.WasConnected -and -not $stopped), $script:RestoreMode) -Work {
+            [void](Start-Background -ArgList @($state.Before, $Queue, $reconnect, $script:RestoreMode) -Work {
                 param($restore, $q, $reconnect, $restoreMode)
                 try {
-                    Restore-WarpConfig -Config $restore -Queue $q -Reconnect:$reconnect -RestoreMode:$restoreMode
-                    $true
+                    $result = Restore-WarpConfig -Config $restore -Queue $q -Reconnect:$reconnect -RestoreMode:$restoreMode
+                    $result.Ok
                 } catch { Write-PanelLog -Queue $q -Message ('Restore failed: ' + $_.Exception.Message); $false }
             } -OnDone {
                 param($restored)
@@ -248,7 +255,7 @@ function Start-Action {
         }
         if (-not $stopped -and -not $state.Failed) {
             try {
-                if ($script:ActionResume) { $Settings.gaming = $false; Save-Settings }
+                if ($script:ActionResume) { Set-WarpPause -Clear; $Settings.gaming = $false; Save-Settings }
                 & $script:ActionDone $val
             } catch { Add-Log ('UI error: ' + $_) }
         }
@@ -274,8 +281,7 @@ function Complete-Action {
 }
 
 function Stop-CurrentAction {
-    # The Stop button / tray item / "Stop test". Ends the running job at once. For connect, test and server changes it
-    # also turns WARP off and marks it paused, so nothing turns it back on by itself.
+    # Only an explicit Stop on a connection change should leave WARP off.
     $j = $script:ActionJob
     if (-not $script:Busy) { Start-Disconnect 'Stop connecting'; return }
     if (-not $j) { return }
@@ -287,6 +293,31 @@ function Stop-CurrentAction {
     Set-Home 'Stopping' 'Ending the job...' 'Amber' 'Sync' 'Please wait'
     $ui.BtnStopTest.IsEnabled = $false
     try { [void]$j.PS.BeginStop($null, $null) } catch { Add-Log ('Stop: ' + $_.Exception.Message) }
+}
+
+function Format-Elapsed($Time) {
+    if (-not $Time) { return '-' }
+    $age = (Get-Date) - [datetime]$Time
+    if ($age.TotalMinutes -lt 1) { return 'just now' }
+    if ($age.TotalHours -lt 1) { return "$($age.Minutes) min ago" }
+    if ($age.TotalDays -lt 1) { return "$($age.Hours) h ago" }
+    "$($age.Days) d ago"
+}
+
+function Show-CheckTimes($History, $NextTry) {
+    $parts = @()
+    if ($History.Checked) { $parts += 'Checked ' + (Format-Elapsed $History.Checked) }
+    if ($History.LastFix) { $parts += 'Last auto-fix ' + $History.LastFix.ToString('h:mm tt') }
+    if ($NextTry -and [datetime]$NextTry -gt (Get-Date)) { $parts += 'Next try ' + ([datetime]$NextTry).ToString('h:mm tt') }
+    $ui.CheckTimes.Text = $parts -join "  $([char]183)  "
+    $colors = @{ ok='#13816A'; warn='#D08C22'; fail='#BB3846'; off='#8E9CAB'; none='#D9E2ED' }
+    $ui.HistoryStrip.Children.Clear()
+    foreach ($slot in $History.Slots) {
+        $bar = [Windows.Controls.Border]::new()
+        $bar.Margin = [Windows.Thickness]::new(1,0,1,0)
+        $bar.Background = To-Brush $colors[$slot]
+        [void]$ui.HistoryStrip.Children.Add($bar)
+    }
 }
 
 function Update-Status {
@@ -319,11 +350,18 @@ function Update-Status {
         if ($r.Status.State -in 'Connected','Disconnected' -and ($doTrace -or $previousState -ne $r.Status.State -or $previousServer -ne $id)) {
             $r.Trace = Get-WarpTrace -TimeoutSec 6
         }
+        if ($doTrace) {
+            try {
+                $r.History = Get-WarpHistorySlots
+                $r.NextTry = (Get-WarpWatchdogState).nextTry
+            } catch {}
+        }
         [pscustomobject]$r
     } -OnDone {
         param($res)
         $script:Polling = $false
         if (-not $res -or $script:Busy) { return }
+        if ($res.History) { Show-CheckTimes $res.History $res.NextTry }
         $script:ClientPhase = $res.Phase
         $script:ClientReady = $res.Phase -eq 'Ready'
         $ui.BtnSetup.Visibility = if ($res.Phase -in 'Install','Register') { 'Visible' } else { 'Collapsed' }
@@ -358,7 +396,9 @@ function Update-Status {
             $script:TraceOk = $null
             $script:TraceIp = ''
         }
+        $previous = $script:CurrentServer
         $script:CurrentServer = ConvertTo-WarpServerId -Protocol $conf.Protocol -Endpoint $conf.Endpoint -MasqueHttp $conf.MasqueHttp
+        if ($previous -ne $script:CurrentServer -or ($res.History -and $ui.ServersView.IsVisible)) { Update-ServerList }
         $route = if ($script:CurrentServer) { Format-WarpServer $script:CurrentServer } else { 'Automatic server' }
         $MiRoute.Text = $route
         $ui.ActiveServerText.Text = "Configured route: $route"
@@ -371,7 +411,7 @@ function Update-Status {
         $gaming = ($Settings.gaming -and $res.Paused)
         $ui.LinkGame.Content = if ($gaming) { 'Resume WARP' } else { 'Pause for gaming' }
         $MiGame.Text = $ui.LinkGame.Content
-        $help = if ($script:AutoFixOn) { 'Auto-fix is on it.' } else { 'Try Next server or Fix my connection.' }
+        $help = if ($script:AutoFixOn) { 'Auto-fix is on it.' } else { 'Try Next server or Repair now.' }
         switch ($s.State) {
             'Connected' {
                 if (-not (Test-WarpTunnelMode $conf.Mode)) { Set-Home 'Connected' "Client mode: $($conf.Mode)." 'Green' 'Shield' 'Disconnect' }
@@ -476,20 +516,26 @@ function Update-ServerList {
     try { $rows = @(Get-WarpSortedEndpoints -RepoRoot $Root -WarningVariable catalogWarnings -WarningAction SilentlyContinue) }
     catch { $ui.TestedText.Text = $_.Exception.Message; return }
     $script:ServerRows = $rows
-    $script:BestEndpoint = if ($rows.Count -and $rows[0].Ok) { $rows[0].Endpoint } else { $null }
+    $script:BestEndpoint = $rows | Where-Object { $_.Ok -and $null -ne $_.Mbps } |
+        Sort-Object Mbps -Descending | Select-Object -First 1 -ExpandProperty Endpoint
     $selected = $ui.ServerGrid.SelectedItem.Endpoint
     $direct = Get-WarpDirectResult
     $directDown = if ($direct -and $null -ne $direct.Mbps -and "$($direct.Mbps)" -ne '') { [double]$direct.Mbps } else { $null }
     $ui.DirectText.Text = if ($direct -and ($null -ne $directDown -or $direct.PingMs)) {
         $when = try { $t = [datetime]$direct.Tested; if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm') } else { $t.ToString('dd MMM HH:mm') } } catch { '' }
         'Without WARP: {0}, ping {1} ms ({2}). "vs direct" = download through WARP as a share of this.' -f (Format-Pair $direct.Mbps $direct.UpMbps), $direct.PingMs, $when
-    } else { 'Without WARP: not measured yet. "Test all servers" and "Test speed" measure it.' }
+    } else { 'Without WARP: not measured yet. "Re-test all servers" and "Test speed" measure it.' }
     $display = @(foreach ($r in $rows) {
         [pscustomobject]@{
             Endpoint = $r.Endpoint
             Route = (Format-WarpServer $r.Endpoint) -replace '^WireGuard ', 'WG '
+            LastWorked = Format-Elapsed $r.LastOk
             City = if ($r.Colo -and $ColoNames[$r.Colo]) { $ColoNames[$r.Colo] } elseif ($r.Colo) { $r.Colo } else { '-' }
-            Result = if ($r.Endpoint -eq $script:BestEndpoint) { 'Best' } elseif ($r.Ok) { 'Verified' } elseif ($r.Tested) { 'Failed' } else { 'Untested' }
+            # "Fastest" = fastest download in the last full test (header line shows its time).
+            Result = $(
+                $fastest = $r.Endpoint -eq $script:BestEndpoint
+                if ($r.Endpoint -eq $script:CurrentServer) { if ($fastest) { 'Current, fastest' } else { 'Current' } }
+                elseif ($fastest) { 'Fastest' } elseif ($r.Ok) { 'Verified' } elseif ($r.Tested) { 'Failed' } else { 'Untested' })
             Ping = if ($null -ne $r.PingMs) { "$($r.PingMs) ms" } else { '-' }
             Loss = if ($null -ne $r.LossPct) { "$($r.LossPct)%" } else { '-' }
             Down = if ($null -ne $r.Mbps) { "$($r.Mbps)" } else { '-' }
@@ -578,7 +624,7 @@ function Start-FullTest([string]$Title) {
         param($q, $l)
         $best = Find-WarpBestEndpoint -Endpoints $l -Queue $q
         if ($best) { $best } else { $false }
-    } @(, $list) -Resume -HomeText 'Testing servers' -HomeSub 'Measuring the available routes. Click Stop to cancel.' -Done {
+    } @(, $list) -Resume -StopMode Restore -HomeText 'Testing servers' -Done {
         param($winner)
         if ($winner) { Show-ActionNotice ("Connected to " + (Format-WarpServer $winner) + '. See Servers for results.') }
         else {
@@ -591,17 +637,31 @@ function Start-FullTest([string]$Title) {
 function Start-Connect([string]$Title = 'Connect') {
     if ($script:Busy) { return }
     # Connect on the current server. If it carries no traffic within 25 s, try the next best servers (up to 6).
-    $list = @($script:ServerRows | Where-Object { $_.Ok -or -not $_.Tested } | Select-Object -First 6 | ForEach-Object { $_.Endpoint })
+    $list = @(Get-WarpSortedEndpoints -RepoRoot $Root | Select-Object -First 6 | ForEach-Object { $_.Endpoint })
     Start-Action $Title {
         param($q, $l)
+        # Start-Action holds watchdog.run while both processes share this file.
+        $state = Get-WarpWatchdogState
+        Reset-WarpBackoff $state
+        Write-WarpJson (Join-Path (Get-WarpPanelDataDir) 'watchdog.json') $state
+        $current = Get-WarpCurrentServer
         $mode = (Get-WarpConfig).Mode
-        Invoke-WarpCliChecked -Arguments @('connect') -Queue $q | Out-Null
-        if (-not (Test-WarpTunnelMode $mode)) { return }
-        $w = Wait-WarpConnected -TimeoutSec 25
+        try {
+            Invoke-WarpCliChecked -Arguments @('connect') -Queue $q | Out-Null
+            if (-not (Test-WarpTunnelMode $mode)) { return }
+            $w = Wait-WarpConnected -TimeoutSec 25
+        } catch {
+            if (-not (Test-WarpTunnelMode $mode)) { throw }
+            $w = @{ Ok=$false; Reason=$_.Exception.Message }
+        }
+        Save-WarpAttempt $current $w $q
         if ($w.Ok) { Write-PanelLog -Queue $q -Message "OK: warp=$($w.Trace.Warp) colo=$($w.Trace.Colo) loc=$($w.Trace.Loc)"; return }
         if (-not $l.Count) { throw "Current server failed ($($w.Reason))." }
         Write-PanelLog -Queue $q -Message "Current server failed ($($w.Reason)). Trying the next best servers - click Stop to give up."
-        if (-not (Connect-WarpFailover -Endpoints $l -After (Get-WarpCurrentServer) -Queue $q -TimeoutSec 25)) { throw 'No server connected.' }
+        # Skip the route that just failed. Short waits keep a manual Connect under about 2 minutes.
+        $others = @($l | Where-Object { $_ -ne $current })
+        if (-not $others.Count) { throw "Current server failed ($($w.Reason))." }
+        if (-not (Connect-WarpFailover -Endpoints $others -Queue $q -TimeoutSec 20 -NoRetry)) { throw 'No server connected.' }
     } @(, $list) -Resume -HomeText 'Connecting' -HomeSub 'Click Stop to cancel.'
 }
 
@@ -650,7 +710,7 @@ function Start-SpeedTest {
             Write-PanelLog -Queue $q -Message "WARP is back on via $($w.Trace.Colo)."
         }
         [pscustomobject]$res
-    } @($viaWarp) -HomeText 'Speed test' -HomeSub 'With and without WARP, about 40 seconds. Click Stop to cancel.' -Done {
+    } @($viaWarp) -StopMode Restore -HomeText 'Speed test' -Done {
         param($r)
         if (-not $r) { return }
         Save-SpeedResult $r
@@ -672,7 +732,9 @@ function Start-SelectServer([string]$Endpoint, [string]$Title) {
     Start-Action $Title {
         param($q, $e)
         if (-not (Test-WarpTunnelMode (Get-WarpConfig).Mode)) { throw 'The client is no longer in a WARP tunnel mode.' }
-        $result = Set-WarpPakistanFix -Endpoint $e -Queue $q -TimeoutSec 30
+        try { $result = Set-WarpPakistanFix -Endpoint $e -Queue $q -TimeoutSec 30 }
+        catch { Save-WarpAttempt $e $null $q; throw }
+        Save-WarpAttempt $e $result $q
         if (-not $result.Ok) { throw $result.Reason }
     } @($Endpoint) -Resume -HomeText 'Connecting' -HomeSub "$(Format-WarpServer $Endpoint). Click Stop to cancel."
 }
@@ -692,6 +754,7 @@ function Invoke-Main {
     switch ([string]$ui.BtnMain.Content) {
         'Connect' { Start-Connect }
         'Stop' { Stop-CurrentAction }
+        'Cancel' { Stop-CurrentAction }
         'Please wait' { }
         default { Start-Disconnect }
     }
@@ -708,17 +771,27 @@ function Confirm-Panel([string]$Text, [string]$Title) {
 function Invoke-Fix {
     Show-Window
     if ($script:Busy -or -not (Confirm-TunnelMode)) { return }
-    $ans = Confirm-Panel -Title 'Fix my connection' -Text "This tests every server (download, upload, ping, loss), picks the fastest and connects.`n`nThis can interrupt your connection for several minutes. You can click Stop test at any time. Continue?"
-    if ($ans -eq 'Yes') { Start-FullTest 'Fix my connection' }
+    $routes = @(Get-WarpSortedEndpoints -RepoRoot $Root | Select-Object -First 6 -ExpandProperty Endpoint)
+    if (-not $routes.Count) { Show-ActionNotice 'No servers are available.'; return }
+    Start-Action 'Repair now' {
+        param($q,$list)
+        $route = Connect-WarpFailover -Endpoints $list -TimeoutSec 20 -NoRetry -Queue $q
+        if (-not $route) { throw 'No server connected.' }
+        $route
+    } @(, $routes) -StopMode Restore -Resume -HomeText 'Repairing' -Done {
+        param($route)
+        Show-ActionNotice ('Connected to ' + (Format-WarpServer $route) + '.')
+    }
 }
 
 function Install-Watchdog {
     $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $WatchdogArgs
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
     $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($existing) {
         if (-not (Test-OwnWatchdog $existing)) { throw 'Another installation owns the Windows task.' }
+        Set-ScheduledTask -TaskName $TaskName -Settings $settings -ErrorAction Stop | Out-Null
         Enable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null
         return
     }
@@ -793,7 +866,7 @@ $Timer.Add_Tick({
                 foreach ($l in ($new -split "`r?`n")) {
                     if ($l -match 'Connected on (\S+)') { Notify 'WARP fixed itself' ("Connected through {0}." -f $Matches[1]); Add-Log ('auto-fix: ' + $l) }
                     elseif ($l -match 'Reconnected') { Notify 'WARP reconnected' 'WARP dropped and is back on.'; Add-Log ('auto-fix: ' + $l) }
-                    elseif ($l -match 'All endpoints failed') { Notify 'WARP is not working' 'All servers failed. Auto-fix keeps trying every minute.'; Add-Log ('auto-fix: ' + $l) }
+                    elseif ($l -match 'All routes failed') { Notify 'WARP is not working' 'All servers failed. Auto-fix will try again later.'; Add-Log ('auto-fix: ' + $l) }
                 }
             }
         }
@@ -973,7 +1046,19 @@ function Test-DailyDue {
     Test-WarpDailyDue -Enabled $Settings.autoRetest -LegacyBaseline $Settings.dailyBaseline -MinHours 18 -NightOnly
 }
 
+function Update-WatchdogLimit {
+    try {
+        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($task -and (Test-OwnWatchdog $task) -and $task.Settings.ExecutionTimeLimit -ne 'PT10M') {
+            $task.Settings.ExecutionTimeLimit = 'PT10M'
+            Set-ScheduledTask -TaskName $TaskName -Settings $task.Settings -ErrorAction Stop | Out-Null
+            Add-Log 'Auto-fix time limit updated to 10 minutes.'
+        }
+    } catch { Add-Log ('Could not update Auto-fix time limit: ' + $_.Exception.Message) }
+}
+
 function Start-Up {
+    Update-WatchdogLimit
     if (-not $Settings.firstRunDone) { $ui.WelcomeCard.Visibility = 'Visible' }
     $savedResults = Get-WarpEndpointResults
     if ($savedResults -and $savedResults.tested -and -not $savedResults.PSObject.Properties['fullTested'] -and -not $Settings.dailyBaseline) {

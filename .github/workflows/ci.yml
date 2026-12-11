@@ -25,3 +25,9 @@ jobs:
       - name: Run offline concurrent history regression
         shell: powershell
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/Test-HistoryConcurrency.ps1
+      - name: Run offline WPF interface tests
+        shell: powershell
+        run: powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File tests/Test-V2Interface.ps1
+      - name: Run offline first-start tests
+        shell: powershell
+        run: powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File tests/Test-FirstStart.ps1

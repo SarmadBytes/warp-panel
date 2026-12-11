@@ -61,11 +61,18 @@ try {
     Click-Ui BtnSettings
     Assert-Ui ($ui.SettingsView.Visibility -eq 'Visible' -and $ui.ModeCombo.SelectedItem.Content -eq 'warp+doh') 'Settings shows the long client mode correctly'
     $ui.WatchdogBox.IsChecked = $true
+    Assert-Ui ($fixtureData.Task.Settings.ExecutionTimeLimit -eq 'PT10M') 'Auto-fix has a ten minute limit'
     Assert-Ui ($fixtureData.Task.Actions[0].Arguments.EndsWith('"' + $env:WARP_PANEL_DATA_DIR + '"')) 'Watchdog action carries the isolated profile'
+    $fixtureData.Task.Settings.ExecutionTimeLimit = 'PT72H'
+    Update-WatchdogLimit
+    Update-WatchdogLimit
+    Assert-Ui ($fixtureData.Task.Settings.ExecutionTimeLimit -eq 'PT10M' -and $fixtureData.TaskUpdates -eq 1) 'Owned task is upgraded only once'
     $ui.WatchdogBox.IsChecked = $false
     Assert-Ui (-not $fixtureData.Task) 'Auto-fix toggle removes the owned fixture task'
     $fixtureData.Task = [pscustomobject]@{ State='Ready'; Actions=@([pscustomobject]@{ Execute='wscript.exe'; Arguments='"other\watchdog-hidden.vbs"' }) }
     Update-Footer
+    Update-WatchdogLimit
+    Assert-Ui ($fixtureData.TaskUpdates -eq 1) 'A foreign task is never upgraded'
     Assert-Ui (-not $ui.WatchdogBox.IsEnabled) 'Another installation keeps ownership of its watchdog'
     $fixtureData.Task = $null
     Update-Footer
@@ -100,6 +107,15 @@ try {
     Click-Ui BtnBack
     Click-Ui LinkCopy
     Assert-Ui ($fixtureData.Clipboard -match 'Tunnel estimate:') 'Copy details includes the tunnel estimate'
+    $fixtureData.DelayTransfer = $true
+    $beforeCancel = $fixtureData.Commands.Count
+    Click-Ui LinkSpeed
+    Wait-Ui { $script:Busy -and $script:ActionState.Before -and $ui.BtnStopTest.Content -eq 'Cancel' } 'Speed test offers Cancel'
+    Click-Ui BtnStopTest
+    Wait-Ui { -not $script:Busy -and -not $script:Polling } 'Speed test cancellation completes'
+    $calls = $fixtureData.Commands.ToArray() | Select-Object -Skip $beforeCancel
+    Assert-Ui (($calls -contains "tunnel endpoint set $chosen") -and ($calls -contains 'connect') -and $fixtureData.State -eq 'Connected' -and -not (Test-WarpPause)) 'Cancel restores and reconnects without pausing'
+    $fixtureData.DelayTransfer = $false
     Click-Ui LinkSpeed
     Wait-Ui { -not $script:Busy -and -not $script:Polling -and $Settings.lastSpeed -gt 0 } 'Speed panel saves fixture rates'
     Click-Ui LinkGame
@@ -112,10 +128,11 @@ try {
     Wait-Ui { $script:Busy -and $ui.Overlay.Visibility -eq 'Visible' -and $ui.OverlayLine.Text -match '^1 of 13' } 'Sweep progress stays visible from Servers'
     Click-Ui BtnSettings
     Click-Ui BtnStopTest
-    Wait-Ui { -not $script:Busy -and $fixtureData.State -eq 'Disconnected' -and (Test-WarpPause) } 'Shared Stop works from Settings and pauses WARP'
+    Wait-Ui { -not $script:Busy -and $fixtureData.State -eq 'Connected' -and -not (Test-WarpPause) } 'Cancel from Settings reconnects WARP'
     Assert-Ui ($fixtureData.Endpoint -eq $chosen -and $fixtureData.Mode -eq 'WarpWithDnsOverHttps') 'Stop restores the original server and preserves mode'
     Assert-Ui (-not (Get-WarpEndpointResults).fullTested) 'Interrupted sweep does not claim completion'
     $fixtureData.DelayTransfer = $false
+    $fixtureData.State = 'Disconnected'
     $fixtureData.Mode = 'DnsOverHttps'
     Update-Status -WithTrace
     Wait-Ui { -not $script:Polling -and $script:Config.Mode -eq 'DnsOverHttps' } 'DNS-only mode can be read'
@@ -142,7 +159,13 @@ try {
     Wait-Ui { -not $script:Busy -and -not $script:Polling -and [bool](Get-WarpEndpointResults).fullTested } 'Full simulated sweep saves a verified winner' 35
     Assert-Ui (@((Get-WarpEndpointResults).results).Count -eq 13) 'Full sweep writes one row per approved server'
     Assert-Ui ($fixtureData.Mode -eq 'WarpWithDnsOverHttps') 'Full sweep keeps the original tunnel mode'
-    Assert-Ui ($ui.ServerGrid.Items[0].Result -eq 'Best') 'Saved winner is visible in the server table'
+    Assert-Ui (@($ui.ServerGrid.Items | Where-Object Result -match 'fastest|Fastest').Count -eq 1) 'Fastest measured route is visible'
+    Assert-Ui (@($ui.ServerGrid.Items | Where-Object { $_.Result -match '^Current' -and $_.LastWorked -ne '-' }).Count -eq 1) 'Current route shows when it worked'
+    $testedBefore = (Get-WarpEndpointResults).fullTested
+    Click-Ui BtnBack
+    Click-Ui LinkFix
+    Wait-Ui { -not $script:Busy -and -not $script:Polling -and $ui.ActionNoticeText.Text -like 'Connected to *' } 'Repair now reconnects'
+    Assert-Ui ((Get-WarpEndpointResults).fullTested -eq $testedBefore) 'Repair does not run a sweep'
     $watchdog = Join-Path $Root 'watchdog.ps1'
     $fixtureData.State = 'Disconnected'
     Set-WarpPause

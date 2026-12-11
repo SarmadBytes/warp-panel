@@ -6,6 +6,16 @@ The panel controls the official client through `warp-cli`. Open Settings → Dia
 
 ![WARP Panel](docs/screenshot-home.png)
 
+## Updates 2026-12-12 (3.1)
+
+- Cancel a test to restore your settings and reconnect if WARP was on.
+- Repair now tries up to six routes without a speed test. Re-test all servers still measures speed.
+- Auto-fix waits for a network, gives WARP time after sleep, and waits longer after each failed round.
+- Each Auto-fix run gets three minutes. Slow client commands time out. Restore checks real traffic.
+- Servers shows the current route, the fastest in the last test and when each route last worked. Recent failures get a one-hour break in the ranking.
+- Home shows check and retry times. The panel keeps the newest 20 full-test CSV files.
+- CI also checks the interface and first start offline.
+
 ## The problem
 
 Since late 2026 many users in Pakistan see WARP stuck on **"Connecting"** or **"Unable – Failed to perform happy eyeballs"**, on both Windows and Android. Freelancers lose client calls, uploads and Git pushes.

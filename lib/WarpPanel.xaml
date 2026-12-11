@@ -149,7 +149,8 @@
               <StackPanel Margin="0,0,15,0">
                 <TextBlock Text="CONNECTION" FontSize="12" FontWeight="SemiBold" Foreground="#B2CEE9"/>
                 <TextBlock x:Name="HomeState" FontSize="34" FontWeight="SemiBold" Foreground="White" Text="Getting ready" Margin="0,5,0,0"/>
-                <TextBlock x:Name="HomeSub" Foreground="#D8E7F8" Text="Reading the Cloudflare WARP client." Margin="0,4,0,16"/>
+                <TextBlock x:Name="HomeSub" Foreground="#D8E7F8" Text="Reading the Cloudflare WARP client." Margin="0,4,0,3"/>
+                <TextBlock x:Name="CheckTimes" FontSize="12" Foreground="#CFD9E5" TextWrapping="Wrap" Margin="0,0,0,12"/>
                 <WrapPanel>
                   <Button x:Name="BtnMain" Content="Please wait" Style="{StaticResource Primary}" MinWidth="135"/>
                   <Button x:Name="BtnSetup" Content="Install WARP" Margin="8,0,0,0" Visibility="Collapsed"/>
@@ -186,19 +187,20 @@
             </Border>
           </Grid>
           <WrapPanel>
-            <Button x:Name="LinkFix" Content="Fix connection" Margin="0,0,8,6"/>
+            <Button x:Name="LinkFix" Content="Repair now" Margin="0,0,8,6"/>
             <Button x:Name="LinkNext" Content="Next server" Margin="0,0,8,6"/>
             <Button x:Name="LinkSpeed" Content="Test speed" Margin="0,0,8,6"/>
             <Button x:Name="LinkGame" Content="Pause for gaming" Margin="0,0,8,6"/>
             <Button x:Name="LinkCopy" Content="Copy details" Margin="0,0,0,6"/>
           </WrapPanel>
+          <UniformGrid x:Name="HistoryStrip" Columns="48" Rows="1" Height="7" Margin="0,6,0,0" ToolTip="Last 24 hours. Green: working. Amber: checking or repaired. Red: failed. Grey: off or offline."/>
           <TextBlock x:Name="InfoFix" Style="{StaticResource MutedText}" Margin="2,5,0,0"/>
         </StackPanel>
       </ScrollViewer>
       <Grid x:Name="ServersView" Margin="20,18" Visibility="Collapsed">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <DockPanel Margin="0,0,0,12">
-          <Button x:Name="LinkRetest" DockPanel.Dock="Right" Content="Test all servers" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          <Button x:Name="LinkRetest" DockPanel.Dock="Right" Content="Re-test all servers" VerticalAlignment="Center" Margin="12,0,0,0"/>
           <StackPanel>
             <TextBlock Text="Servers" Style="{StaticResource Title}"/>
             <TextBlock x:Name="TestedText" Style="{StaticResource MutedText}" Margin="0,3,0,0"/>
@@ -211,14 +213,15 @@
                     CanUserSortColumns="False" SelectionMode="Single" HeadersVisibility="Column" RowHeight="36"
                     GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E8EFF7" RowHeaderWidth="0">
             <DataGrid.Columns>
-              <DataGridTextColumn Header="Server" Binding="{Binding Route}" Width="2.4*" MinWidth="164"/>
-              <DataGridTextColumn Header="City" Binding="{Binding City}" Width="*" MinWidth="52"/>
-              <DataGridTextColumn Header="Result" Binding="{Binding Result}" Width="*" MinWidth="65"/>
-              <DataGridTextColumn Header="Ping" Binding="{Binding Ping}" Width="72"/>
-              <DataGridTextColumn Header="Loss" Binding="{Binding Loss}" Width="60"/>
-              <DataGridTextColumn Header="Down" Binding="{Binding Down}" Width="60"/>
-              <DataGridTextColumn Header="Up" Binding="{Binding Up}" Width="56"/>
-              <DataGridTextColumn Header="vs direct" Binding="{Binding Share}" Width="80"/>
+              <DataGridTextColumn Header="Server" Binding="{Binding Route}" Width="*" MinWidth="176"/>
+              <DataGridTextColumn Header="City" Binding="{Binding City}" Width="78"/>
+              <DataGridTextColumn Header="Result" Binding="{Binding Result}" Width="124"/>
+              <DataGridTextColumn Header="Last OK" Binding="{Binding LastWorked}" Width="80"/>
+              <DataGridTextColumn Header="Ping" Binding="{Binding Ping}" Width="64"/>
+              <DataGridTextColumn Header="Loss" Binding="{Binding Loss}" Width="54"/>
+              <DataGridTextColumn Header="Down" Binding="{Binding Down}" Width="56"/>
+              <DataGridTextColumn Header="Up" Binding="{Binding Up}" Width="50"/>
+              <DataGridTextColumn Header="vs direct" Binding="{Binding Share}" Width="74"/>
             </DataGrid.Columns>
           </DataGrid>
         </Border>

@@ -19,8 +19,9 @@ $fixtureData = [hashtable]::Synchronized(@{
 function Get-ScheduledTask { param($TaskName,$ErrorAction) $fixtureData.Task }
 function New-ScheduledTaskAction { param($Execute,$Argument) [pscustomobject]@{ Execute=$Execute; Arguments=$Argument } }
 function New-ScheduledTaskTrigger { param([switch]$Once,$At,$RepetitionInterval) 'trigger' }
-function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries,[switch]$StartWhenAvailable,$MultipleInstances) 'settings' }
-function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Description,$ErrorAction) $fixtureData.Task = [pscustomobject]@{ State='Ready'; Actions=@($Action) } }
+function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries,[switch]$StartWhenAvailable,$MultipleInstances,$ExecutionTimeLimit) [pscustomobject]@{ ExecutionTimeLimit=[Xml.XmlConvert]::ToString($ExecutionTimeLimit) } }
+function Set-ScheduledTask { param($TaskName,$Settings,$ErrorAction) $fixtureData.Task.Settings=$Settings; $fixtureData.TaskUpdates++ }
+function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Description,$ErrorAction) $fixtureData.Task = [pscustomobject]@{ State='Ready'; Actions=@($Action); Settings=$Settings } }
 function Unregister-ScheduledTask { param($TaskName,$Confirm,$ErrorAction) $fixtureData.Task = $null }
 function Enable-ScheduledTask { param($TaskName,$ErrorAction) $fixtureData.Task.State='Ready' }
 function Get-ItemProperty { param($Path,$Name,$ErrorAction) if ($fixtureData.Startup) { [pscustomobject]@{ WarpPanel=$fixtureData.Startup } } }
